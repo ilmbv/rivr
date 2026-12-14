@@ -1,0 +1,163 @@
+{
+  "Function": {
+    "prefix": "fn",
+    "body": [
+      "fn ${1:void} ${2:name}(${3}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Function definition"
+  },
+  "Public function": {
+    "prefix": "pubfn",
+    "body": [
+      "pub fn ${1:void} ${2:name}(${3}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Public function definition"
+  },
+  "One-line function": {
+    "prefix": "fn1",
+    "body": [
+      "fn ${1:bool} ${2:name}(${3}) return ${0:expr};"
+    ],
+    "description": "Short function with a one-expression body"
+  },
+  "Generic function": {
+    "prefix": "fngen",
+    "body": [
+      "fn ${1:T} ${2:name}<${1:T}>(${3:T} a, ${1:T} b) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Generic function"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "\t${2:isize} ${3:n};",
+      "$0",
+      "}"
+    ],
+    "description": "Struct definition"
+  },
+  "Constructor": {
+    "prefix": "ctor",
+    "body": [
+      "${1:Name}(${2}) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Constructor of a struct"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Name} {",
+      "\t${2:A},",
+      "\t${3:B},",
+      "}"
+    ],
+    "description": "Enum definition"
+  },
+  "Flags enum": {
+    "prefix": "flagsenum",
+    "body": [
+      "flags enum ${1:u8} ${2:Name} {",
+      "\t${3:A} = 1,",
+      "\t${4:B} = 2,",
+      "}"
+    ],
+    "description": "Flags enum definition"
+  },
+  "If": {
+    "prefix": "if",
+    "body": [
+      "if (${1:cond})",
+      "\t$0"
+    ],
+    "description": "If statement with a one-statement body"
+  },
+  "If block": {
+    "prefix": "ifb",
+    "body": [
+      "if ${1:cond} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "If statement with a block"
+  },
+  "If else": {
+    "prefix": "ife",
+    "body": [
+      "if ${1:cond} {",
+      "\t$2",
+      "} else {",
+      "\t$0",
+      "}"
+    ],
+    "description": "If/else statement"
+  },
+  "While": {
+    "prefix": "while",
+    "body": [
+      "while (${1:cond})",
+      "\t$0"
+    ],
+    "description": "While loop"
+  },
+  "For": {
+    "prefix": "for",
+    "body": [
+      "for (isize ${1:i} = 0; ${1:i} < ${2:n}; ${1:i} += 1) {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Counting for loop"
+  },
+  "Switch": {
+    "prefix": "switch",
+    "body": [
+      "switch ${1:x} {",
+      "case ${2:A}:",
+      "\t$3",
+      "default:",
+      "\t$0",
+      "}"
+    ],
+    "description": "Switch statement"
+  },
+  "Import": {
+    "prefix": "import",
+    "body": [
+      "import ${1:std.${2:fmt}};"
+    ],
+    "description": "Import a module"
+  },
+  "Defer": {
+    "prefix": "defer",
+    "body": [
+      "defer ${1:free(buf)};"
+    ],
+    "description": "Deferred statement at scope exit"
+  },
+  "Main": {
+    "prefix": "main",
+    "body": [
+      "fn isize main(isize argc, **u8 argv) {",
+      "\t$0",
+      "\t0",
+      "}"
+    ],
+    "description": "Program entry point"
+  },
+  "Printf": {
+    "prefix": "printf",
+    "body": [
+      "printf(\"${1:%s}\\\\n\", ${2:arg});"
+    ],
+    "description": "Printf call"
+  }
+}

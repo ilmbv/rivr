@@ -1,0 +1,183 @@
+{
+  "name": "rivr",
+  "displayName": "rivr",
+  "description": "rivr language support: syntax highlighting, snippets, build, run, JIT run and format",
+  "version": "0.1.0",
+  "publisher": "rivr",
+  "license": "GPL-2.0-only",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "keywords": [
+    "rivr",
+    "systems programming"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:rivr"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "rivr",
+        "aliases": [
+          "rivr",
+          "rv"
+        ],
+        "extensions": [
+          ".rv"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "rivr",
+        "scopeName": "source.rivr",
+        "path": "./syntaxes/rivr.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "rivr",
+        "path": "./snippets/rivr.json"
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "rivr",
+        "owner": "rivr",
+        "source": "rivr",
+        "applyTo": "all",
+        "fileLocation": [
+          "relative",
+          "${workspaceFolder}"
+        ],
+        "pattern": {
+          "regexp": "^(.*?):(\\d+):(\\d+):\\s+(error|warning|note):\\s+(.*?)(?:\\s+\\[[^\\]]*\\])?$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "severity": 4,
+          "message": 5
+        }
+      },
+      {
+        "name": "rivr-nofile",
+        "owner": "rivr",
+        "source": "rivr",
+        "applyTo": "all",
+        "pattern": {
+          "regexp": "^(?:rivr|error|fatal):\\s+(.*)$",
+          "message": 1
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "rivr.build",
+        "title": "Build File",
+        "category": "rivr",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "rivr.run",
+        "title": "Build and Run File",
+        "category": "rivr",
+        "icon": "$(play)"
+      },
+      {
+        "command": "rivr.jit",
+        "title": "Compile and Run File in Memory (JIT)",
+        "category": "rivr"
+      },
+      {
+        "command": "rivr.formatDocument",
+        "title": "Format Document",
+        "category": "rivr"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "rivr.build",
+          "when": "editorLangId == rivr",
+          "group": "navigation@1"
+        },
+        {
+          "command": "rivr.run",
+          "when": "editorLangId == rivr",
+          "group": "navigation@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "rivr.build",
+          "when": "editorLangId == rivr"
+        },
+        {
+          "command": "rivr.run",
+          "when": "editorLangId == rivr"
+        },
+        {
+          "command": "rivr.jit",
+          "when": "editorLangId == rivr"
+        },
+        {
+          "command": "rivr.formatDocument",
+          "when": "editorLangId == rivr"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "rivr",
+      "properties": {
+        "rivr.compiler": {
+          "type": "string",
+          "default": "",
+          "description": "Path of the rivr compiler. Empty: build/rivr of the workspace, else rivr from PATH."
+        },
+        "rivr.optimization": {
+          "type": "string",
+          "default": "-O2",
+          "enum": [
+            "-O0",
+            "-O1",
+            "-O2",
+            "-O3",
+            "-Os",
+            "-Oz"
+          ],
+          "description": "Optimization level of build and run."
+        },
+        "rivr.target": {
+          "type": "string",
+          "default": "",
+          "description": "Target architecture, for example arm64 or ppc. Empty: the compiler's default for this host."
+        },
+        "rivr.cpu": {
+          "type": "string",
+          "default": "",
+          "description": "CPU model and ISA extensions, for example x86-64-v3 or +avx2. Empty: the target's baseline."
+        },
+        "rivr.flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "More compiler options, one per entry, for example -g or -fno-strict-aliasing."
+        },
+        "rivr.outputDirectory": {
+          "type": "string",
+          "default": "",
+          "description": "Directory of the built programs, relative to the workspace or absolute. Empty: next to the source file."
+        }
+      }
+    }
+  }
+}
