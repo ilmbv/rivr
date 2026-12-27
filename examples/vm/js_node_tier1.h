@@ -421,6 +421,7 @@ struct OpenSSLBridge : VmOpenSSLCrypto {
   using SSL_METHOD = void;
   using SSL_CTX = void;
   using SSL = void;
+  using PKCS8_PRIV_KEY_INFO = void;
 
   // Additional ABI constants verified against OpenSSL 3 headers
   static constexpr int kNidCommonName = 13;
@@ -464,6 +465,17 @@ struct OpenSSLBridge : VmOpenSSLCrypto {
   int (*pX509_NAME_get_text_by_NID)(const X509_NAME*, int, char*, int) = nullptr;
   int (*pX509_sign)(X509*, EVP_PKEY*, const EVP_MD*) = nullptr;
   int (*pX509_STORE_add_cert)(X509_STORE*, X509*) = nullptr;
+  EVP_PKEY* (*pd2i_PUBKEY)(EVP_PKEY**, const unsigned char**, long) = nullptr;
+  EVP_PKEY* (*pd2i_AutoPrivateKey)(EVP_PKEY**, const unsigned char**, long) = nullptr;
+  PKCS8_PRIV_KEY_INFO* (*pEVP_PKEY2PKCS8)(const EVP_PKEY*) = nullptr;
+  EVP_PKEY* (*pEVP_PKCS82PKEY)(const PKCS8_PRIV_KEY_INFO*) = nullptr;
+  int (*pi2d_PKCS8_PRIV_KEY_INFO)(const PKCS8_PRIV_KEY_INFO*, unsigned char**) = nullptr;
+  PKCS8_PRIV_KEY_INFO* (*pd2i_PKCS8_PRIV_KEY_INFO)(PKCS8_PRIV_KEY_INFO**, const unsigned char**, long) = nullptr;
+  void (*pPKCS8_PRIV_KEY_INFO_free)(PKCS8_PRIV_KEY_INFO*) = nullptr;
+  EVP_PKEY* (*pEVP_PKEY_new_raw_public_key)(int, void*, const unsigned char*, size_t) = nullptr;
+  EVP_PKEY* (*pEVP_PKEY_new_raw_private_key)(int, void*, const unsigned char*, size_t) = nullptr;
+  int (*pEVP_PKEY_get_raw_public_key)(const EVP_PKEY*, unsigned char*, size_t*) = nullptr;
+  int (*pEVP_PKEY_get_raw_private_key)(const EVP_PKEY*, unsigned char*, size_t*) = nullptr;
 
   // libssl symbols
   const SSL_METHOD* (*pTLS_client_method)() = nullptr;
@@ -528,6 +540,17 @@ struct OpenSSLBridge : VmOpenSSLCrypto {
     loadSym(hCrypto, "X509_NAME_get_text_by_NID", pX509_NAME_get_text_by_NID);
     loadSym(hCrypto, "X509_sign", pX509_sign);
     loadSym(hCrypto, "X509_STORE_add_cert", pX509_STORE_add_cert);
+    loadSym(hCrypto, "d2i_PUBKEY", pd2i_PUBKEY);
+    loadSym(hCrypto, "d2i_AutoPrivateKey", pd2i_AutoPrivateKey);
+    loadSym(hCrypto, "EVP_PKEY2PKCS8", pEVP_PKEY2PKCS8);
+    loadSym(hCrypto, "EVP_PKCS82PKEY", pEVP_PKCS82PKEY);
+    loadSym(hCrypto, "i2d_PKCS8_PRIV_KEY_INFO", pi2d_PKCS8_PRIV_KEY_INFO);
+    loadSym(hCrypto, "d2i_PKCS8_PRIV_KEY_INFO", pd2i_PKCS8_PRIV_KEY_INFO);
+    loadSym(hCrypto, "PKCS8_PRIV_KEY_INFO_free", pPKCS8_PRIV_KEY_INFO_free);
+    loadSym(hCrypto, "EVP_PKEY_new_raw_public_key", pEVP_PKEY_new_raw_public_key);
+    loadSym(hCrypto, "EVP_PKEY_new_raw_private_key", pEVP_PKEY_new_raw_private_key);
+    loadSym(hCrypto, "EVP_PKEY_get_raw_public_key", pEVP_PKEY_get_raw_public_key);
+    loadSym(hCrypto, "EVP_PKEY_get_raw_private_key", pEVP_PKEY_get_raw_private_key);
     okCrypto = c;
 
     hSsl = ::dlopen("libssl.so.3", RTLD_LAZY | RTLD_LOCAL);
@@ -597,6 +620,14 @@ struct Tier1CipherHandle {
   std::vector<uint8_t> authTag;
 };
 
+struct Tier1SubtleKey {
+  std::string alg;
+  std::string hash;
+  std::string type;
+  std::vector<uint8_t> raw;
+  OpenSSLBridge::EVP_PKEY* pkey = nullptr;
+};
+
 struct Tier1TlsHandle {
   OpenSSLBridge::SSL* ssl = nullptr;
   OpenSSLBridge::SSL_CTX* ownedCtx = nullptr;  // non-null for client sockets
@@ -637,6 +668,8 @@ struct Tier1State {
   std::unordered_map<u32, OpenSSLBridge::SSL_CTX*> tlsCtxs;
   u32 nextTlsId = 1;
   std::unordered_map<u32, Tier1TlsHandle> tlsConns;
+  u32 nextSubtleKeyId = 1;
+  std::unordered_map<u32, Tier1SubtleKey> subtleKeys;
 
   // Cached Tier 1 module objects & bridges (GC-traced!)
   JSVal stdinObj = JS_UNDEF;
@@ -660,6 +693,9 @@ struct Tier1State {
   JSVal tier1NativeVal = JS_UNDEF;
   JSVal tlsNativeVal = JS_UNDEF;
   JSVal tier1ModsBundle = JS_UNDEF;
+  JSVal webRound5Val = JS_UNDEF;
+  JSVal subtleCryptoVal = JS_UNDEF;
+  JSVal subtleNativeVal = JS_UNDEF;
   bool cryptoExtAdded = false;
   bool fsExtAdded = false;
   bool zlibExtAdded = false;
@@ -744,6 +780,10 @@ struct Tier1State {
       if (kv.second && ssl.pSSL_CTX_free)
         ssl.pSSL_CTX_free(kv.second);
     tlsCtxs.clear();
+    for (auto& kv : subtleKeys)
+      if (kv.second.pkey && ssl.pEVP_PKEY_free)
+        ssl.pEVP_PKEY_free(kv.second.pkey);
+    subtleKeys.clear();
     for (auto& w : fsWatches) {
       if (!w.closed && w.fd >= 0) {
         unwatchFd(w.fd);
@@ -807,6 +847,9 @@ void JSRuntime::markTier1Roots() {
   markVal(t.tier1NativeVal);
   markVal(t.tlsNativeVal);
   markVal(t.tier1ModsBundle);
+  markVal(t.webRound5Val);
+  markVal(t.subtleCryptoVal);
+  markVal(t.subtleNativeVal);
   for (const auto& w : t.fsWatches)
     markVal(w.obj);
 }
@@ -1929,6 +1972,8 @@ static const OpenSSLBridge::EVP_MD* lookupEvpMd(OpenSSLBridge& ssl, std::string_
     return ssl.pEVP_sha256();
   if (alg == "sha512" || alg == "sha-512" || alg == "rsa-sha512")
     return ssl.pEVP_sha512();
+  if (alg == "sha384" || alg == "sha-384" || alg == "rsa-sha384")
+    return ssl.pEVP_sha384 ? ssl.pEVP_sha384() : nullptr;
   if (alg == "sha1" || alg == "sha-1" || alg == "rsa-sha1")
     return ssl.pEVP_sha1();
   if (alg.size() > 4 && alg.compare(0, 4, "rsa-") == 0)
@@ -2351,6 +2396,848 @@ static JSVal natCryptoVerify(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
     ssl.pEVP_MD_CTX_free(mctx);
   ssl.pEVP_PKEY_free(pkey);
   return rc == 1 ? JS_TRUE : JS_FALSE;
+}
+
+// --- Web Crypto API (crypto.subtle) Native Backend (vm_crypto.h + OpenSSLBridge) ---
+
+// FIPS 180-4 SHA-384 (same compression as SHA-512 with SHA-384 IV, truncated to 48 bytes)
+[[gnu::noinline, gnu::cold]] static std::vector<uint8_t> vmHashSha384(const uint8_t* data, size_t len) {
+  static constexpr uint64_t kK[80] = {
+      0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+      0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL, 0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+      0xd807aa98a3030242ULL, 0x12835b0145706fbeULL, 0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+      0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL, 0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+      0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL, 0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+      0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL, 0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+      0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL, 0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+      0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL, 0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+      0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL, 0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+      0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL, 0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+      0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL, 0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+      0xd192e819d6ef5218ULL, 0xd69906245565a910ULL, 0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+      0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL, 0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+      0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL, 0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+      0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL, 0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+      0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL, 0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+      0xca273eceea26619cULL, 0xd186b8c721c0c207ULL, 0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+      0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL, 0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+      0x28db77f523047d84ULL, 0x32caab7b40c72493ULL, 0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+      0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL};
+  std::vector<uint8_t> m(data, data + len);
+  m.push_back(0x80);
+  while ((m.size() % 128) != 112)
+    m.push_back(0);
+  for (int i = 0; i < 8; i++)
+    m.push_back(0);
+  uint64_t bits = (uint64_t)len * 8ULL;
+  for (int i = 7; i >= 0; i--)
+    m.push_back((uint8_t)((bits >> (i * 8)) & 0xff));
+  uint64_t h[8] = {
+      0xcbbb9d5dc1059ed8ULL, 0x629a292a367cd507ULL, 0x9159015a3070dd17ULL, 0x152fecd8f70e5939ULL,
+      0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL};
+  for (size_t off = 0; off < m.size(); off += 128) {
+    uint64_t w[80];
+    for (int i = 0; i < 16; i++) {
+      uint64_t v = 0;
+      for (int j = 0; j < 8; j++)
+        v = (v << 8) | m[off + i * 8 + j];
+      w[i] = v;
+    }
+    for (int i = 16; i < 80; i++) {
+      uint64_t s0 = vmRotr64(w[i - 15], 1) ^ vmRotr64(w[i - 15], 8) ^ (w[i - 15] >> 7);
+      uint64_t s1 = vmRotr64(w[i - 2], 19) ^ vmRotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint64_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 80; i++) {
+      uint64_t S1 = vmRotr64(e, 14) ^ vmRotr64(e, 18) ^ vmRotr64(e, 41);
+      uint64_t ch = (e & f) ^ ((~e) & g);
+      uint64_t t1 = hh + S1 + ch + kK[i] + w[i];
+      uint64_t S0 = vmRotr64(a, 28) ^ vmRotr64(a, 34) ^ vmRotr64(a, 39);
+      uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint64_t t2 = S0 + maj;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + t1;
+      d = c;
+      c = b;
+      b = a;
+      a = t1 + t2;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    h[5] += f;
+    h[6] += g;
+    h[7] += hh;
+  }
+  std::vector<uint8_t> out(48);
+  for (int i = 0; i < 6; i++)
+    for (int j = 0; j < 8; j++)
+      out[i * 8 + j] = (uint8_t)((h[i] >> ((7 - j) * 8)) & 0xff);
+  return out;
+}
+
+[[gnu::noinline, gnu::cold]] static std::vector<uint8_t> subtleComputeHash(std::string_view hashName,
+                                                                           const uint8_t* data, size_t len, bool& ok) {
+  ok = true;
+  if (hashName == "SHA-1")
+    return vmHashSha1(data, len);
+  if (hashName == "SHA-256")
+    return vmHashSha256(data, len);
+  if (hashName == "SHA-384")
+    return vmHashSha384(data, len);
+  if (hashName == "SHA-512")
+    return vmHashSha512(data, len);
+  ok = false;
+  return {};
+}
+
+[[gnu::noinline, gnu::cold]] static std::vector<uint8_t> subtleComputeHmac(std::string_view hashName,
+                                                                           const uint8_t* key, size_t keyLen,
+                                                                           const uint8_t* msg, size_t msgLen,
+                                                                           bool& ok) {
+  ok = true;
+  if (hashName == "SHA-1")
+    return vmComputeHmac(VM_HASH_SHA1, key, keyLen, msg, msgLen);
+  if (hashName == "SHA-256")
+    return vmComputeHmac(VM_HASH_SHA256, key, keyLen, msg, msgLen);
+  if (hashName == "SHA-512")
+    return vmComputeHmac(VM_HASH_SHA512, key, keyLen, msg, msgLen);
+  if (hashName == "SHA-384") {
+    constexpr size_t bs = 128;
+    std::vector<uint8_t> k(bs, 0);
+    if (keyLen > bs) {
+      auto hk = vmHashSha384(key, keyLen);
+      memcpy(k.data(), hk.data(), hk.size());
+    } else if (keyLen) {
+      memcpy(k.data(), key, keyLen);
+    }
+    std::vector<uint8_t> inner(bs + msgLen);
+    for (size_t i = 0; i < bs; i++)
+      inner[i] = k[i] ^ 0x36;
+    if (msgLen)
+      memcpy(inner.data() + bs, msg, msgLen);
+    auto ih = vmHashSha384(inner.data(), inner.size());
+    std::vector<uint8_t> outer(bs + ih.size());
+    for (size_t i = 0; i < bs; i++)
+      outer[i] = k[i] ^ 0x5c;
+    memcpy(outer.data() + bs, ih.data(), ih.size());
+    return vmHashSha384(outer.data(), outer.size());
+  }
+  ok = false;
+  return {};
+}
+
+static JSVal makeAbFromVec(JSRuntime* rt, const std::vector<uint8_t>& v) {
+  JSObject* ab = rt->newArrayBuffer((u32)v.size());
+  if (!v.empty())
+    memcpy(asNative<JSArrayBuffer, NK_ARRAYBUFFER>(ab)->data, v.data(), v.size());
+  return fromPtr(TAG_OBJ, ab);
+}
+
+static std::vector<uint8_t> subtleBytesArg(JSRuntime* rt, JSVal v) {
+  const uint8_t* p = nullptr;
+  size_t len = 0;
+  if (extractByteView(v, p, len))
+    return std::vector<uint8_t>(p, p + len);
+  rt->throwTypeError("Expected an ArrayBuffer or ArrayBufferView");
+}
+
+// Compact ASN.1 DER helpers for RSA JWK <-> SPKI/PKCS#8 conversion
+static void derPushLen(std::vector<uint8_t>& dst, size_t len) {
+  if (len < 128) {
+    dst.push_back((uint8_t)len);
+    return;
+  }
+  uint8_t tmp[8];
+  int cnt = 0;
+  size_t x = len;
+  while (x > 0) {
+    tmp[cnt++] = (uint8_t)(x & 0xff);
+    x >>= 8;
+  }
+  dst.push_back((uint8_t)(0x80 | cnt));
+  for (int i = cnt - 1; i >= 0; i--)
+    dst.push_back(tmp[i]);
+}
+static std::vector<uint8_t> derWrap(uint8_t tag, const uint8_t* data, size_t len) {
+  std::vector<uint8_t> out;
+  out.push_back(tag);
+  derPushLen(out, len);
+  out.insert(out.end(), data, data + len);
+  return out;
+}
+static std::vector<uint8_t> derIntFromUnsigned(const std::vector<uint8_t>& raw) {
+  size_t i = 0;
+  while (i + 1 < raw.size() && raw[i] == 0)
+    i++;
+  std::vector<uint8_t> body;
+  if (i == raw.size()) {
+    body.push_back(0);
+  } else {
+    if (raw[i] & 0x80)
+      body.push_back(0);
+    body.insert(body.end(), raw.begin() + (ptrdiff_t)i, raw.end());
+  }
+  return derWrap(0x02, body.data(), body.size());
+}
+static bool derReadTlv(const uint8_t* p, size_t len, size_t& pos, uint8_t& tag, const uint8_t*& val, size_t& vlen) {
+  if (pos + 2 > len)
+    return false;
+  tag = p[pos++];
+  uint8_t b0 = p[pos++];
+  if ((b0 & 0x80) == 0) {
+    vlen = b0;
+  } else {
+    int nbytes = b0 & 0x7f;
+    if (nbytes == 0 || nbytes > 4 || pos + (size_t)nbytes > len)
+      return false;
+    vlen = 0;
+    for (int i = 0; i < nbytes; i++)
+      vlen = (vlen << 8) | p[pos++];
+  }
+  if (pos + vlen > len)
+    return false;
+  val = p + pos;
+  pos += vlen;
+  return true;
+}
+static bool derReadUnsignedInt(const uint8_t* p, size_t len, size_t& pos, std::vector<uint8_t>& out) {
+  uint8_t tag = 0;
+  const uint8_t* v = nullptr;
+  size_t vl = 0;
+  if (!derReadTlv(p, len, pos, tag, v, vl) || tag != 0x02 || vl == 0)
+    return false;
+  size_t i = 0;
+  while (i + 1 < vl && v[i] == 0)
+    i++;
+  out.assign(v + i, v + vl);
+  return true;
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleDigest(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 2)
+    rt->throwTypeError("subtle.digest requires algorithm and data");
+  std::string hashName = rt->toString(a[0]);
+  std::vector<uint8_t> data = subtleBytesArg(rt, a[1]);
+  bool ok = false;
+  auto dig = subtleComputeHash(hashName, data.data(), data.size(), ok);
+  if (!ok)
+    rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported digest algorithm: " + hashName));
+  return makeAbFromVec(rt, dig);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleGenKey(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 2)
+    rt->throwTypeError("subtle.generateKey missing arguments");
+  std::string alg = rt->toString(a[0]);
+  std::string hash = (n > 1 && !isNullish(a[1])) ? rt->toString(a[1]) : "";
+  int bits = (n > 2 && isNum(a[2])) ? (int)asNum(a[2]) : 0;
+  Tier1State& t = getTier1(rt);
+  if (alg == "HMAC" || alg == "AES-GCM" || alg == "AES-CBC" || alg == "AES-CTR") {
+    if (alg == "HMAC") {
+      if (bits <= 0)
+        bits = (hash == "SHA-384" || hash == "SHA-512") ? 1024 : 512;
+    } else {
+      if (bits != 128 && bits != 192 && bits != 256)
+        rt->throwVal(makeDomError(rt, "OperationError", "AES key length must be 128, 192, or 256"));
+    }
+    Tier1SubtleKey k;
+    k.alg = alg;
+    k.hash = hash;
+    k.type = "secret";
+    k.raw.resize((size_t)((bits + 7) / 8));
+    vmFillCryptoRandom(k.raw.data(), k.raw.size());
+    u32 kid = t.nextSubtleKeyId++;
+    t.subtleKeys[kid] = std::move(k);
+    return fromNum((double)kid);
+  }
+  auto& ssl = OpenSSLBridge::get();
+  if (!ssl.okCrypto)
+    rt->throwVal(makeDomError(rt, "OperationError", "OpenSSL libcrypto unavailable"));
+  int pkeyId = 0;
+  if (alg == "Ed25519")
+    pkeyId = OpenSSLBridge::kEvpPkeyEd25519;
+  else if (alg == "RSASSA-PKCS1-v1_5")
+    pkeyId = OpenSSLBridge::kEvpPkeyRsa;
+  else
+    rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported key generation algorithm: " + alg));
+  auto* pctx = ssl.pEVP_PKEY_CTX_new_id(pkeyId, nullptr);
+  if (!pctx)
+    rt->throwVal(makeDomError(rt, "OperationError", "EVP_PKEY_CTX_new_id failed"));
+  OpenSSLBridge::EVP_PKEY* pkey = nullptr;
+  bool ok = (ssl.pEVP_PKEY_keygen_init(pctx) == 1);
+  if (ok && pkeyId == OpenSSLBridge::kEvpPkeyRsa && ssl.pEVP_PKEY_CTX_set_rsa_keygen_bits)
+    ok = (ssl.pEVP_PKEY_CTX_set_rsa_keygen_bits(pctx, bits >= 512 ? bits : 2048) == 1);
+  if (ok)
+    ok = (ssl.pEVP_PKEY_keygen(pctx, &pkey) == 1);
+  ssl.pEVP_PKEY_CTX_free(pctx);
+  if (!ok || !pkey)
+    rt->throwVal(makeDomError(rt, "OperationError", "Key generation failed: " + ssl.lastErr()));
+  // Duplicate reference or SPKI for public key so both keys independently own EVP_PKEY*
+  OpenSSLBridge::EVP_PKEY* pubPkey = nullptr;
+  if (ssl.pEVP_PKEY_up_ref && ssl.pEVP_PKEY_up_ref(pkey) == 1) {
+    pubPkey = pkey;
+  } else {
+    unsigned char* der = nullptr;
+    int derLen = ssl.pi2d_PUBKEY ? ssl.pi2d_PUBKEY(pkey, &der) : -1;
+    if (derLen > 0 && der && ssl.pd2i_PUBKEY) {
+      const unsigned char* cp = der;
+      pubPkey = ssl.pd2i_PUBKEY(nullptr, &cp, derLen);
+      ssl.pCRYPTO_free(der, __FILE__, __LINE__);
+    }
+  }
+  if (!pubPkey) {
+    ssl.pEVP_PKEY_free(pkey);
+    rt->throwVal(makeDomError(rt, "OperationError", "Failed to reference generated public key"));
+  }
+  u32 pubId = t.nextSubtleKeyId++;
+  t.subtleKeys[pubId] = Tier1SubtleKey{alg, hash, "public", {}, pubPkey};
+  u32 privId = t.nextSubtleKeyId++;
+  t.subtleKeys[privId] = Tier1SubtleKey{alg, hash, "private", {}, pkey};
+  JSArray* pair = rt->newArray(2);
+  pair->data[0] = fromNum((double)pubId);
+  pair->data[1] = fromNum((double)privId);
+  return fromPtr(TAG_ARR, pair);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleImportKey(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 4)
+    rt->throwTypeError("subtle.importKey missing arguments");
+  std::string fmt = rt->toString(a[0]);
+  std::string alg = rt->toString(a[2]);
+  std::string hash = !isNullish(a[3]) ? rt->toString(a[3]) : "";
+  Tier1State& t = getTier1(rt);
+  Tier1SubtleKey k;
+  k.alg = alg;
+  k.hash = hash;
+  auto b64uProp = [&](JSObject* jo, const char* prop, std::vector<uint8_t>& out) -> bool {
+    JSVal v = rt->getObjProp(jo, rt->internProp(prop));
+    if (!isTag(v, TAG_STR))
+      return false;
+    std::string_view sv = strView(asPtr<JSString>(v));
+    out = vmBase64Decode((const uint8_t*)sv.data(), sv.size(), true);
+    return true;
+  };
+  if (alg == "HMAC" || alg == "AES-GCM" || alg == "AES-CBC" || alg == "AES-CTR" || alg == "PBKDF2") {
+    if (fmt == "raw") {
+      k.raw = subtleBytesArg(rt, a[1]);
+    } else if (fmt == "jwk" && isTag(a[1], TAG_OBJ)) {
+      if (!b64uProp(asPtr<JSObject>(a[1]), "k", k.raw))
+        rt->throwVal(makeDomError(rt, "DataError", "Invalid symmetric JWK"));
+    } else {
+      rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported importKey format for " + alg));
+    }
+    if ((alg == "AES-GCM" || alg == "AES-CBC" || alg == "AES-CTR") && k.raw.size() != 16 && k.raw.size() != 24 &&
+        k.raw.size() != 32)
+      rt->throwVal(makeDomError(rt, "DataError", "Invalid AES key length"));
+    k.type = "secret";
+    u32 kid = t.nextSubtleKeyId++;
+    t.subtleKeys[kid] = std::move(k);
+    JSArray* r = rt->newArray(3);
+    r->data[0] = fromNum((double)kid);
+    r->data[1] = fromPtr(TAG_STR, rt->newString("secret"));
+    r->data[2] = fromNum((double)(t.subtleKeys[kid].raw.size() * 8));
+    return fromPtr(TAG_ARR, r);
+  }
+  auto& ssl = OpenSSLBridge::get();
+  if (!ssl.okCrypto)
+    rt->throwVal(makeDomError(rt, "OperationError", "OpenSSL libcrypto unavailable"));
+  OpenSSLBridge::EVP_PKEY* pkey = nullptr;
+  std::string keyType = "public";
+  if (fmt == "raw" && alg == "Ed25519") {
+    auto bytes = subtleBytesArg(rt, a[1]);
+    if (bytes.size() != 32 || !ssl.pEVP_PKEY_new_raw_public_key)
+      rt->throwVal(makeDomError(rt, "DataError", "Invalid Ed25519 raw public key"));
+    pkey = ssl.pEVP_PKEY_new_raw_public_key(OpenSSLBridge::kEvpPkeyEd25519, nullptr, bytes.data(), bytes.size());
+    keyType = "public";
+  } else if (fmt == "spki") {
+    auto bytes = subtleBytesArg(rt, a[1]);
+    const unsigned char* cp = bytes.data();
+    pkey = ssl.pd2i_PUBKEY ? ssl.pd2i_PUBKEY(nullptr, &cp, (long)bytes.size()) : nullptr;
+    keyType = "public";
+  } else if (fmt == "pkcs8") {
+    auto bytes = subtleBytesArg(rt, a[1]);
+    const unsigned char* cp = bytes.data();
+    if (ssl.pd2i_PKCS8_PRIV_KEY_INFO && ssl.pEVP_PKCS82PKEY && ssl.pPKCS8_PRIV_KEY_INFO_free) {
+      auto* p8 = ssl.pd2i_PKCS8_PRIV_KEY_INFO(nullptr, &cp, (long)bytes.size());
+      if (p8) {
+        pkey = ssl.pEVP_PKCS82PKEY(p8);
+        ssl.pPKCS8_PRIV_KEY_INFO_free(p8);
+      }
+    }
+    if (!pkey && ssl.pd2i_AutoPrivateKey) {
+      cp = bytes.data();
+      pkey = ssl.pd2i_AutoPrivateKey(nullptr, &cp, (long)bytes.size());
+    }
+    keyType = "private";
+  } else if (fmt == "jwk" && isTag(a[1], TAG_OBJ)) {
+    JSObject* jo = asPtr<JSObject>(a[1]);
+    if (alg == "Ed25519") {
+      std::vector<uint8_t> d, x;
+      if (b64uProp(jo, "d", d) && d.size() == 32 && ssl.pEVP_PKEY_new_raw_private_key) {
+        pkey = ssl.pEVP_PKEY_new_raw_private_key(OpenSSLBridge::kEvpPkeyEd25519, nullptr, d.data(), d.size());
+        keyType = "private";
+      } else if (b64uProp(jo, "x", x) && x.size() == 32 && ssl.pEVP_PKEY_new_raw_public_key) {
+        pkey = ssl.pEVP_PKEY_new_raw_public_key(OpenSSLBridge::kEvpPkeyEd25519, nullptr, x.data(), x.size());
+        keyType = "public";
+      }
+    } else if (alg == "RSASSA-PKCS1-v1_5") {
+      // RSA OID 1.2.840.113549.1.1.1 AlgorithmIdentifier SEQUENCE
+      static constexpr uint8_t kRsaAlgId[] = {0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+                                              0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00};
+      std::vector<uint8_t> vn, ve, vd, vp, vq, vdp, vdq, vqi;
+      if (b64uProp(jo, "n", vn) && b64uProp(jo, "e", ve)) {
+        if (b64uProp(jo, "d", vd) && b64uProp(jo, "p", vp) && b64uProp(jo, "q", vq) && b64uProp(jo, "dp", vdp) &&
+            b64uProp(jo, "dq", vdq) && b64uProp(jo, "qi", vqi)) {
+          std::vector<uint8_t> ver = {0x02, 0x01, 0x00};
+          std::vector<uint8_t> seqBody = ver;
+          for (const auto& comp : {vn, ve, vd, vp, vq, vdp, vdq, vqi}) {
+            auto enc = derIntFromUnsigned(comp);
+            seqBody.insert(seqBody.end(), enc.begin(), enc.end());
+          }
+          auto pkcs1 = derWrap(0x30, seqBody.data(), seqBody.size());
+          std::vector<uint8_t> p8Body = ver;
+          p8Body.insert(p8Body.end(), kRsaAlgId, kRsaAlgId + sizeof(kRsaAlgId));
+          auto oct = derWrap(0x04, pkcs1.data(), pkcs1.size());
+          p8Body.insert(p8Body.end(), oct.begin(), oct.end());
+          auto pkcs8 = derWrap(0x30, p8Body.data(), p8Body.size());
+          const unsigned char* cp = pkcs8.data();
+          if (ssl.pd2i_PKCS8_PRIV_KEY_INFO && ssl.pEVP_PKCS82PKEY && ssl.pPKCS8_PRIV_KEY_INFO_free) {
+            auto* p8 = ssl.pd2i_PKCS8_PRIV_KEY_INFO(nullptr, &cp, (long)pkcs8.size());
+            if (p8) {
+              pkey = ssl.pEVP_PKCS82PKEY(p8);
+              ssl.pPKCS8_PRIV_KEY_INFO_free(p8);
+            }
+          }
+          keyType = "private";
+        } else {
+          auto en = derIntFromUnsigned(vn), ee = derIntFromUnsigned(ve);
+          std::vector<uint8_t> pubBody;
+          pubBody.insert(pubBody.end(), en.begin(), en.end());
+          pubBody.insert(pubBody.end(), ee.begin(), ee.end());
+          auto rsaPub = derWrap(0x30, pubBody.data(), pubBody.size());
+          std::vector<uint8_t> bitBody;
+          bitBody.push_back(0);
+          bitBody.insert(bitBody.end(), rsaPub.begin(), rsaPub.end());
+          auto bitStr = derWrap(0x03, bitBody.data(), bitBody.size());
+          std::vector<uint8_t> spkiBody(kRsaAlgId, kRsaAlgId + sizeof(kRsaAlgId));
+          spkiBody.insert(spkiBody.end(), bitStr.begin(), bitStr.end());
+          auto spki = derWrap(0x30, spkiBody.data(), spkiBody.size());
+          const unsigned char* cp = spki.data();
+          if (ssl.pd2i_PUBKEY)
+            pkey = ssl.pd2i_PUBKEY(nullptr, &cp, (long)spki.size());
+          keyType = "public";
+        }
+      }
+    }
+  } else {
+    rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported importKey format: " + fmt));
+  }
+  if (!pkey)
+    rt->throwVal(makeDomError(rt, "DataError", "Failed to import key: " + ssl.lastErr()));
+  k.type = keyType;
+  k.pkey = pkey;
+  u32 kid = t.nextSubtleKeyId++;
+  t.subtleKeys[kid] = std::move(k);
+  JSArray* r = rt->newArray(3);
+  r->data[0] = fromNum((double)kid);
+  r->data[1] = fromPtr(TAG_STR, rt->newString(keyType));
+  r->data[2] = fromNum(0.0);
+  return fromPtr(TAG_ARR, r);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleExportKey(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 2)
+    rt->throwTypeError("subtle.exportKey missing arguments");
+  std::string fmt = rt->toString(a[0]);
+  u32 kid = (u32)toInt32(a[1]);
+  auto& t = getTier1(rt);
+  auto it = t.subtleKeys.find(kid);
+  if (it == t.subtleKeys.end())
+    rt->throwVal(makeDomError(rt, "InvalidAccessError", "Unknown CryptoKey"));
+  const Tier1SubtleKey& k = it->second;
+  if (k.type == "secret") {
+    if (fmt == "raw")
+      return makeAbFromVec(rt, k.raw);
+    if (fmt == "jwk") {
+      JSObject* jo = rt->newObject(0, rt->objProto);
+      JSVal jv = fromPtr(TAG_OBJ, jo);
+      GcFrame gf{rt->gcTop, &jv, 1};
+      rt->gcTop = &gf;
+      rt->setObjProp(jo, rt->internProp("kty"), fromPtr(TAG_STR, rt->newString("oct")));
+      rt->setObjProp(jo, rt->internProp("k"),
+                     fromPtr(TAG_STR, rt->newString(vmBase64Encode(k.raw.data(), k.raw.size(), true, false))));
+      rt->gcTop = gf.prev;
+      return jv;
+    }
+    rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported exportKey format for secret key: " + fmt));
+  }
+  auto& ssl = OpenSSLBridge::get();
+  if (!ssl.okCrypto || !k.pkey)
+    rt->throwVal(makeDomError(rt, "OperationError", "OpenSSL key unavailable"));
+  if (fmt == "raw" && k.alg == "Ed25519" && k.type == "public") {
+    size_t len = 32;
+    std::vector<uint8_t> out(32);
+    if (!ssl.pEVP_PKEY_get_raw_public_key || ssl.pEVP_PKEY_get_raw_public_key(k.pkey, out.data(), &len) != 1)
+      rt->throwVal(makeDomError(rt, "OperationError", "Failed to export raw Ed25519 public key"));
+    out.resize(len);
+    return makeAbFromVec(rt, out);
+  }
+  if (fmt == "spki") {
+    if (k.type != "public")
+      rt->throwVal(makeDomError(rt, "InvalidAccessError", "spki export requires a public key"));
+    unsigned char* der = nullptr;
+    int derLen = ssl.pi2d_PUBKEY ? ssl.pi2d_PUBKEY(k.pkey, &der) : -1;
+    if (derLen <= 0 || !der)
+      rt->throwVal(makeDomError(rt, "OperationError", "SPKI export failed"));
+    std::vector<uint8_t> out(der, der + derLen);
+    ssl.pCRYPTO_free(der, __FILE__, __LINE__);
+    return makeAbFromVec(rt, out);
+  }
+  if (fmt == "pkcs8") {
+    if (k.type != "private")
+      rt->throwVal(makeDomError(rt, "InvalidAccessError", "pkcs8 export requires a private key"));
+    std::vector<uint8_t> out;
+    if (ssl.pEVP_PKEY2PKCS8 && ssl.pi2d_PKCS8_PRIV_KEY_INFO && ssl.pPKCS8_PRIV_KEY_INFO_free) {
+      auto* p8 = ssl.pEVP_PKEY2PKCS8(k.pkey);
+      if (p8) {
+        unsigned char* der = nullptr;
+        int derLen = ssl.pi2d_PKCS8_PRIV_KEY_INFO(p8, &der);
+        if (derLen > 0 && der) {
+          out.assign(der, der + derLen);
+          ssl.pCRYPTO_free(der, __FILE__, __LINE__);
+        }
+        ssl.pPKCS8_PRIV_KEY_INFO_free(p8);
+      }
+    }
+    if (out.empty())
+      rt->throwVal(makeDomError(rt, "OperationError", "PKCS8 export failed"));
+    return makeAbFromVec(rt, out);
+  }
+  if (fmt == "jwk") {
+    JSObject* jo = rt->newObject(0, rt->objProto);
+    JSVal jv = fromPtr(TAG_OBJ, jo);
+    GcFrame gf{rt->gcTop, &jv, 1};
+    rt->gcTop = &gf;
+    auto setB64 = [&](const char* prop, const std::vector<uint8_t>& v) {
+      rt->setObjProp(jo, rt->internProp(prop),
+                     fromPtr(TAG_STR, rt->newString(vmBase64Encode(v.data(), v.size(), true, false))));
+    };
+    if (k.alg == "Ed25519") {
+      rt->setObjProp(jo, rt->internProp("kty"), fromPtr(TAG_STR, rt->newString("OKP")));
+      rt->setObjProp(jo, rt->internProp("crv"), fromPtr(TAG_STR, rt->newString("Ed25519")));
+      std::vector<uint8_t> pub(32);
+      size_t pubL = 32;
+      if (ssl.pEVP_PKEY_get_raw_public_key && ssl.pEVP_PKEY_get_raw_public_key(k.pkey, pub.data(), &pubL) == 1) {
+        pub.resize(pubL);
+        setB64("x", pub);
+      }
+      if (k.type == "private") {
+        std::vector<uint8_t> priv(32);
+        size_t privL = 32;
+        if (ssl.pEVP_PKEY_get_raw_private_key && ssl.pEVP_PKEY_get_raw_private_key(k.pkey, priv.data(), &privL) == 1) {
+          priv.resize(privL);
+          setB64("d", priv);
+        }
+      }
+      rt->gcTop = gf.prev;
+      return jv;
+    }
+    if (k.alg == "RSASSA-PKCS1-v1_5") {
+      rt->setObjProp(jo, rt->internProp("kty"), fromPtr(TAG_STR, rt->newString("RSA")));
+      if (k.type == "public") {
+        unsigned char* der = nullptr;
+        int derLen = ssl.pi2d_PUBKEY ? ssl.pi2d_PUBKEY(k.pkey, &der) : -1;
+        if (derLen > 0 && der) {
+          size_t p = 0;
+          uint8_t tag = 0;
+          const uint8_t* v = nullptr;
+          size_t vl = 0;
+          bool ok = derReadTlv(der, (size_t)derLen, p, tag, v, vl) && tag == 0x30;
+          if (ok) {
+            size_t sp = 0;
+            const uint8_t *v1 = nullptr, *v2 = nullptr;
+            size_t l1 = 0, l2 = 0;
+            uint8_t t1 = 0, t2 = 0;
+            ok = derReadTlv(v, vl, sp, t1, v1, l1) && derReadTlv(v, vl, sp, t2, v2, l2) && t2 == 0x03 && l2 > 1;
+            if (ok) {
+              size_t bp = 1;
+              const uint8_t* rseq = nullptr;
+              size_t rlen = 0;
+              uint8_t rtag = 0;
+              if (derReadTlv(v2, l2, bp, rtag, rseq, rlen) && rtag == 0x30) {
+                size_t rp = 0;
+                std::vector<uint8_t> vn, ve;
+                if (derReadUnsignedInt(rseq, rlen, rp, vn) && derReadUnsignedInt(rseq, rlen, rp, ve)) {
+                  setB64("n", vn);
+                  setB64("e", ve);
+                }
+              }
+            }
+          }
+          ssl.pCRYPTO_free(der, __FILE__, __LINE__);
+        }
+      } else {
+        auto* p8 = ssl.pEVP_PKEY2PKCS8 ? ssl.pEVP_PKEY2PKCS8(k.pkey) : nullptr;
+        unsigned char* der = nullptr;
+        int derLen = (p8 && ssl.pi2d_PKCS8_PRIV_KEY_INFO) ? ssl.pi2d_PKCS8_PRIV_KEY_INFO(p8, &der) : -1;
+        if (p8 && ssl.pPKCS8_PRIV_KEY_INFO_free)
+          ssl.pPKCS8_PRIV_KEY_INFO_free(p8);
+        if (derLen > 0 && der) {
+          size_t p = 0;
+          uint8_t tag = 0;
+          const uint8_t* v = nullptr;
+          size_t vl = 0;
+          if (derReadTlv(der, (size_t)derLen, p, tag, v, vl) && tag == 0x30) {
+            size_t sp = 0;
+            const uint8_t *v1 = nullptr, *v2 = nullptr, *v3 = nullptr;
+            size_t l1 = 0, l2 = 0, l3 = 0;
+            uint8_t t1 = 0, t2 = 0, t3 = 0;
+            if (derReadTlv(v, vl, sp, t1, v1, l1) && derReadTlv(v, vl, sp, t2, v2, l2) &&
+                derReadTlv(v, vl, sp, t3, v3, l3) && t3 == 0x04) {
+              size_t kp = 0;
+              const uint8_t* rseq = nullptr;
+              size_t rlen = 0;
+              uint8_t rtag = 0;
+              if (derReadTlv(v3, l3, kp, rtag, rseq, rlen) && rtag == 0x30) {
+                size_t rp = 0;
+                std::vector<uint8_t> ver, vn, ve, vd, vp, vq, vdp, vdq, vqi;
+                if (derReadUnsignedInt(rseq, rlen, rp, ver) && derReadUnsignedInt(rseq, rlen, rp, vn) &&
+                    derReadUnsignedInt(rseq, rlen, rp, ve) && derReadUnsignedInt(rseq, rlen, rp, vd) &&
+                    derReadUnsignedInt(rseq, rlen, rp, vp) && derReadUnsignedInt(rseq, rlen, rp, vq) &&
+                    derReadUnsignedInt(rseq, rlen, rp, vdp) && derReadUnsignedInt(rseq, rlen, rp, vdq) &&
+                    derReadUnsignedInt(rseq, rlen, rp, vqi)) {
+                  setB64("n", vn);
+                  setB64("e", ve);
+                  setB64("d", vd);
+                  setB64("p", vp);
+                  setB64("q", vq);
+                  setB64("dp", vdp);
+                  setB64("dq", vdq);
+                  setB64("qi", vqi);
+                }
+              }
+            }
+          }
+          ssl.pCRYPTO_free(der, __FILE__, __LINE__);
+        }
+      }
+      rt->gcTop = gf.prev;
+      return jv;
+    }
+    rt->gcTop = gf.prev;
+  }
+  rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported exportKey format: " + fmt));
+  return JS_UNDEF;
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleSign(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 2)
+    rt->throwTypeError("subtle.sign missing arguments");
+  u32 kid = (u32)toInt32(a[0]);
+  std::vector<uint8_t> data = subtleBytesArg(rt, a[1]);
+  auto& t = getTier1(rt);
+  auto it = t.subtleKeys.find(kid);
+  if (it == t.subtleKeys.end())
+    rt->throwVal(makeDomError(rt, "InvalidAccessError", "Unknown CryptoKey"));
+  const Tier1SubtleKey& k = it->second;
+  if (k.alg == "HMAC") {
+    bool ok = false;
+    auto mac = subtleComputeHmac(k.hash, k.raw.data(), k.raw.size(), data.data(), data.size(), ok);
+    if (!ok)
+      rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported HMAC hash: " + k.hash));
+    return makeAbFromVec(rt, mac);
+  }
+  auto& ssl = OpenSSLBridge::get();
+  if (!ssl.okCrypto || !k.pkey)
+    rt->throwVal(makeDomError(rt, "OperationError", "OpenSSL unavailable"));
+  const OpenSSLBridge::EVP_MD* md = (k.alg == "Ed25519") ? nullptr : lookupEvpMd(ssl, k.hash);
+  if (k.alg != "Ed25519" && !md)
+    rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported hash: " + k.hash));
+  auto* mctx = ssl.pEVP_MD_CTX_new();
+  size_t sigLen = 0;
+  std::vector<uint8_t> sig;
+  bool ok = mctx && ssl.pEVP_DigestSignInit(mctx, nullptr, md, nullptr, k.pkey) == 1 &&
+            ssl.pEVP_DigestSign(mctx, nullptr, &sigLen, data.data(), data.size()) == 1;
+  if (ok) {
+    sig.resize(sigLen);
+    ok = (ssl.pEVP_DigestSign(mctx, sig.data(), &sigLen, data.data(), data.size()) == 1);
+  }
+  if (mctx)
+    ssl.pEVP_MD_CTX_free(mctx);
+  if (!ok)
+    rt->throwVal(makeDomError(rt, "OperationError", "subtle.sign failed: " + ssl.lastErr()));
+  sig.resize(sigLen);
+  return makeAbFromVec(rt, sig);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleVerify(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 3)
+    rt->throwTypeError("subtle.verify missing arguments");
+  u32 kid = (u32)toInt32(a[0]);
+  std::vector<uint8_t> sig = subtleBytesArg(rt, a[1]);
+  std::vector<uint8_t> data = subtleBytesArg(rt, a[2]);
+  auto& t = getTier1(rt);
+  auto it = t.subtleKeys.find(kid);
+  if (it == t.subtleKeys.end())
+    rt->throwVal(makeDomError(rt, "InvalidAccessError", "Unknown CryptoKey"));
+  const Tier1SubtleKey& k = it->second;
+  if (k.alg == "HMAC") {
+    bool ok = false;
+    auto mac = subtleComputeHmac(k.hash, k.raw.data(), k.raw.size(), data.data(), data.size(), ok);
+    if (!ok || mac.size() != sig.size())
+      return JS_FALSE;
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < mac.size(); i++)
+      diff = (uint8_t)(diff | (mac[i] ^ sig[i]));
+    return diff == 0 ? JS_TRUE : JS_FALSE;
+  }
+  auto& ssl = OpenSSLBridge::get();
+  if (!ssl.okCrypto || !k.pkey)
+    rt->throwVal(makeDomError(rt, "OperationError", "OpenSSL unavailable"));
+  const OpenSSLBridge::EVP_MD* md = (k.alg == "Ed25519") ? nullptr : lookupEvpMd(ssl, k.hash);
+  if (k.alg != "Ed25519" && !md)
+    rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported hash: " + k.hash));
+  auto* mctx = ssl.pEVP_MD_CTX_new();
+  int rc = (mctx && ssl.pEVP_DigestVerifyInit(mctx, nullptr, md, nullptr, k.pkey) == 1)
+               ? ssl.pEVP_DigestVerify(mctx, sig.data(), sig.size(), data.data(), data.size())
+               : 0;
+  if (mctx)
+    ssl.pEVP_MD_CTX_free(mctx);
+  return rc == 1 ? JS_TRUE : JS_FALSE;
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal subtleAesCrypt(JSRuntime* rt, const JSVal* a, u32 n, bool isEnc) {
+  // args: (kid, ivOrCounter, data, aadOrNull, tagBits)
+  if (n < 3)
+    rt->throwTypeError("subtle AES missing arguments");
+  u32 kid = (u32)toInt32(a[0]);
+  std::vector<uint8_t> iv = subtleBytesArg(rt, a[1]);
+  std::vector<uint8_t> data = subtleBytesArg(rt, a[2]);
+  std::vector<uint8_t> aad;
+  if (n > 3 && !isNullish(a[3]))
+    aad = subtleBytesArg(rt, a[3]);
+  int tagBits = (n > 4 && isNum(a[4])) ? (int)asNum(a[4]) : 128;
+  auto& t = getTier1(rt);
+  auto it = t.subtleKeys.find(kid);
+  if (it == t.subtleKeys.end())
+    rt->throwVal(makeDomError(rt, "InvalidAccessError", "Unknown CryptoKey"));
+  const Tier1SubtleKey& k = it->second;
+  auto& ssl = OpenSSLBridge::get();
+  if (!ssl.okCrypto)
+    rt->throwVal(makeDomError(rt, "OperationError", "OpenSSL unavailable"));
+  const OpenSSLBridge::EVP_CIPHER* cipher = nullptr;
+  bool isGcm = (k.alg == "AES-GCM");
+  if (isGcm) {
+    cipher = k.raw.size() == 16 ? ssl.pEVP_aes_128_gcm() : k.raw.size() == 24 ? ssl.pEVP_aes_192_gcm()
+                                                                              : ssl.pEVP_aes_256_gcm();
+  } else if (k.alg == "AES-CBC") {
+    if (iv.size() != 16)
+      rt->throwVal(makeDomError(rt, "OperationError", "AES-CBC iv must be 16 bytes"));
+    cipher = k.raw.size() == 16 ? ssl.pEVP_aes_128_cbc() : k.raw.size() == 24 ? ssl.pEVP_aes_192_cbc()
+                                                                              : ssl.pEVP_aes_256_cbc();
+  } else if (k.alg == "AES-CTR") {
+    if (iv.size() != 16)
+      rt->throwVal(makeDomError(rt, "OperationError", "AES-CTR counter must be 16 bytes"));
+    cipher = k.raw.size() == 16 ? ssl.pEVP_aes_128_ctr() : k.raw.size() == 24 ? ssl.pEVP_aes_192_ctr()
+                                                                              : ssl.pEVP_aes_256_ctr();
+  } else {
+    rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported cipher: " + k.alg));
+  }
+  size_t tagBytes = (size_t)(tagBits / 8);
+  if (isGcm && (tagBits != 32 && tagBits != 64 && tagBits != 96 && tagBits != 104 && tagBits != 112 && tagBits != 120 && tagBits != 128))
+    rt->throwVal(makeDomError(rt, "OperationError", "Invalid AES-GCM tagLength"));
+  size_t ctLen = data.size();
+  if (isGcm && !isEnc) {
+    if (data.size() < tagBytes)
+      rt->throwVal(makeDomError(rt, "OperationError", "Ciphertext shorter than authentication tag"));
+    ctLen = data.size() - tagBytes;
+  }
+  auto* ctx = ssl.pEVP_CIPHER_CTX_new();
+  if (!ctx)
+    rt->throwVal(makeDomError(rt, "OperationError", "EVP_CIPHER_CTX_new failed"));
+  int rc = isEnc ? ssl.pEVP_EncryptInit_ex(ctx, cipher, nullptr, nullptr, nullptr)
+                 : ssl.pEVP_DecryptInit_ex(ctx, cipher, nullptr, nullptr, nullptr);
+  if (rc == 1 && isGcm && !iv.empty())
+    rc = ssl.pEVP_CIPHER_CTX_ctrl(ctx, OpenSSLBridge::kEvpCtrlAeadSetIvlen, (int)iv.size(), nullptr);
+  if (rc == 1)
+    rc = isEnc ? ssl.pEVP_EncryptInit_ex(ctx, nullptr, nullptr, k.raw.data(), iv.data())
+               : ssl.pEVP_DecryptInit_ex(ctx, nullptr, nullptr, k.raw.data(), iv.data());
+  int outLen = 0, finLen = 0;
+  if (rc == 1 && isGcm && !aad.empty())
+    rc = isEnc ? ssl.pEVP_EncryptUpdate(ctx, nullptr, &outLen, aad.data(), (int)aad.size())
+               : ssl.pEVP_DecryptUpdate(ctx, nullptr, &outLen, aad.data(), (int)aad.size());
+  std::vector<uint8_t> out(ctLen + 32);
+  if (rc == 1 && ctLen > 0)
+    rc = isEnc ? ssl.pEVP_EncryptUpdate(ctx, out.data(), &outLen, data.data(), (int)ctLen)
+               : ssl.pEVP_DecryptUpdate(ctx, out.data(), &outLen, data.data(), (int)ctLen);
+  else
+    outLen = 0;
+  if (rc == 1 && isGcm && !isEnc) {
+    std::vector<uint8_t> tag(data.begin() + (ptrdiff_t)ctLen, data.end());
+    rc = ssl.pEVP_CIPHER_CTX_ctrl(ctx, OpenSSLBridge::kEvpCtrlAeadSetTag, (int)tag.size(), tag.data());
+  }
+  if (rc == 1)
+    rc = isEnc ? ssl.pEVP_EncryptFinal_ex(ctx, out.data() + outLen, &finLen)
+               : ssl.pEVP_DecryptFinal_ex(ctx, out.data() + outLen, &finLen);
+  if (rc != 1) {
+    ssl.pEVP_CIPHER_CTX_free(ctx);
+    rt->throwVal(makeDomError(rt, "OperationError", isEnc ? "Encryption failed" : "Decryption failed"));
+  }
+  out.resize((size_t)(outLen + finLen));
+  if (isGcm && isEnc) {
+    std::vector<uint8_t> tag(tagBytes);
+    if (ssl.pEVP_CIPHER_CTX_ctrl(ctx, OpenSSLBridge::kEvpCtrlAeadGetTag, (int)tagBytes, tag.data()) != 1) {
+      ssl.pEVP_CIPHER_CTX_free(ctx);
+      rt->throwVal(makeDomError(rt, "OperationError", "Failed to get AES-GCM tag"));
+    }
+    out.insert(out.end(), tag.begin(), tag.end());
+  }
+  ssl.pEVP_CIPHER_CTX_free(ctx);
+  return makeAbFromVec(rt, out);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleEncrypt(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  return subtleAesCrypt(rt, a, n, true);
+}
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleDecrypt(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  return subtleAesCrypt(rt, a, n, false);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSubtleDeriveBits(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  // args: (kid, salt, iterations, hashName, bitLen)
+  if (n < 5)
+    rt->throwTypeError("subtle.deriveBits missing arguments");
+  u32 kid = (u32)toInt32(a[0]);
+  std::vector<uint8_t> salt = subtleBytesArg(rt, a[1]);
+  int iters = toInt32(a[2]);
+  std::string hashName = rt->toString(a[3]);
+  int bitLen = toInt32(a[4]);
+  if (iters <= 0 || bitLen < 0 || (bitLen % 8) != 0)
+    rt->throwVal(makeDomError(rt, "OperationError", "Invalid PBKDF2 parameters"));
+  auto& t = getTier1(rt);
+  auto it = t.subtleKeys.find(kid);
+  if (it == t.subtleKeys.end() || it->second.alg != "PBKDF2")
+    rt->throwVal(makeDomError(rt, "InvalidAccessError", "Invalid PBKDF2 baseKey"));
+  auto& ssl = OpenSSLBridge::get();
+  if (!ssl.okCrypto || !ssl.pPKCS5_PBKDF2_HMAC)
+    rt->throwVal(makeDomError(rt, "OperationError", "OpenSSL PBKDF2 unavailable"));
+  const auto* md = lookupEvpMd(ssl, hashName);
+  if (!md)
+    rt->throwVal(makeDomError(rt, "NotSupportedError", "Unsupported PBKDF2 hash: " + hashName));
+  int keyLen = bitLen / 8;
+  std::vector<uint8_t> out((size_t)keyLen);
+  if (keyLen > 0) {
+    if (ssl.pPKCS5_PBKDF2_HMAC((const char*)it->second.raw.data(), (int)it->second.raw.size(), salt.data(),
+                               (int)salt.size(), iters, md, keyLen, out.data()) != 1)
+      rt->throwVal(makeDomError(rt, "OperationError", "PBKDF2 failed"));
+  }
+  return makeAbFromVec(rt, out);
 }
 
 // --- Native TLS Socket Bridge via dlopen(libssl.so.3) ---
@@ -5240,7 +6127,453 @@ static void attachCryptoTier1Exts(JSRuntime* rt) {
   addM("generateKeyPairSync", natCryptoGenerateKeyPairSync);
   addM("sign", natCryptoSign);
   addM("verify", natCryptoVerify);
+  rt->setObjProp(co, rt->internProp("webcrypto"), rt->cryptoModVal);
   rt->gcEnabled = prevGc;
+}
+
+// --- Web / WinterCG Round 5 Bootstrap (Blob, File, FormData, Compression/DecompressionStream, crypto.subtle) ---
+static const char* kWebRound5BootstrapJs = R"JS(
+((nat) => {
+  const _te = new TextEncoder();
+  const _td = new TextDecoder();
+
+  function normalizeMime(t) {
+    if (t === undefined) return '';
+    const s = String(t).toLowerCase();
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c < 0x20 || c > 0x7e) return '';
+    }
+    return s;
+  }
+
+  function toUint8View(x) {
+    if (x instanceof Uint8Array) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+    if (x instanceof ArrayBuffer) return new Uint8Array(x);
+    if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength);
+    throw new TypeError('Expected BufferSource (ArrayBuffer or ArrayBufferView)');
+  }
+
+  class Blob {
+    constructor(parts, options) {
+      const opts = options || {};
+      const endings = opts.endings !== undefined ? String(opts.endings) : 'transparent';
+      if (endings !== 'transparent' && endings !== 'native')
+        throw new TypeError("Invalid Blob endings: " + endings);
+      this._type = normalizeMime(opts.type);
+      const chunks = [];
+      let total = 0;
+      if (parts !== undefined) {
+        for (const p of parts) {
+          let u8;
+          if (p instanceof Blob) {
+            u8 = p._bytes;
+          } else if (p instanceof ArrayBuffer) {
+            u8 = new Uint8Array(p);
+          } else if (ArrayBuffer.isView(p)) {
+            u8 = new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
+          } else {
+            let s = String(p);
+            if (endings === 'native') s = s.replace(/\r\n|\r/g, '\n');
+            u8 = _te.encode(s);
+          }
+          chunks.push(u8);
+          total += u8.byteLength;
+        }
+      }
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        out.set(c, off);
+        off += c.byteLength;
+      }
+      this._bytes = out;
+    }
+    get size() { return this._bytes.byteLength; }
+    get type() { return this._type; }
+    slice(start, end, contentType) {
+      const len = this._bytes.byteLength;
+      let s = start === undefined ? 0 : Math.trunc(Number(start)) || 0;
+      let e = end === undefined ? len : Math.trunc(Number(end)) || 0;
+      s = s < 0 ? Math.max(len + s, 0) : Math.min(s, len);
+      e = e < 0 ? Math.max(len + e, 0) : Math.min(e, len);
+      const sub = e > s ? this._bytes.slice(s, e) : new Uint8Array(0);
+      return new Blob([sub], { type: contentType !== undefined ? contentType : '' });
+    }
+    bytes() { return Promise.resolve(this._bytes.slice()); }
+    arrayBuffer() { return Promise.resolve(this._bytes.slice().buffer); }
+    text() { return Promise.resolve(_td.decode(this._bytes)); }
+    stream() {
+      const data = this._bytes.slice();
+      return new ReadableStream({
+        start(ctrl) {
+          if (data.byteLength > 0) ctrl.enqueue(data);
+          ctrl.close();
+        }
+      });
+    }
+  }
+  Blob.prototype[Symbol.toStringTag] = 'Blob';
+
+  class File extends Blob {
+    constructor(fileBits, fileName, options) {
+      if (arguments.length < 2)
+        throw new TypeError('File constructor requires at least 2 arguments');
+      super(fileBits, options);
+      this._name = String(fileName);
+      this._lastModified = (options && options.lastModified !== undefined)
+        ? Number(options.lastModified)
+        : Date.now();
+    }
+    get name() { return this._name; }
+    get lastModified() { return this._lastModified; }
+  }
+  File.prototype[Symbol.toStringTag] = 'File';
+
+  class FormData {
+    constructor() { this._entries = []; }
+    _normVal(val, filename) {
+      if (val instanceof Blob) {
+        if (filename !== undefined) return new File([val], String(filename), { type: val.type });
+        if (val instanceof File) return val;
+        return new File([val], 'blob', { type: val.type });
+      }
+      return String(val);
+    }
+    append(name, value, filename) {
+      this._entries.push([String(name), this._normVal(value, filename)]);
+    }
+    set(name, value, filename) {
+      const k = String(name);
+      const v = this._normVal(value, filename);
+      let replaced = false;
+      const next = [];
+      for (const e of this._entries) {
+        if (e[0] === k) {
+          if (!replaced) { next.push([k, v]); replaced = true; }
+        } else {
+          next.push(e);
+        }
+      }
+      if (!replaced) next.push([k, v]);
+      this._entries = next;
+    }
+    get(name) {
+      const k = String(name);
+      for (const e of this._entries) if (e[0] === k) return e[1];
+      return null;
+    }
+    getAll(name) {
+      const k = String(name);
+      const out = [];
+      for (const e of this._entries) if (e[0] === k) out.push(e[1]);
+      return out;
+    }
+    has(name) {
+      const k = String(name);
+      for (const e of this._entries) if (e[0] === k) return true;
+      return false;
+    }
+    delete(name) {
+      const k = String(name);
+      this._entries = this._entries.filter((e) => e[0] !== k);
+    }
+    *keys() { for (const e of this._entries) yield e[0]; }
+    *values() { for (const e of this._entries) yield e[1]; }
+    *entries() { for (const e of this._entries) yield [e[0], e[1]]; }
+    forEach(cb, thisArg) {
+      for (const e of this._entries) cb.call(thisArg, e[1], e[0], this);
+    }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+  FormData.prototype[Symbol.toStringTag] = 'FormData';
+
+  function makeCodecTransform(format, isDecomp) {
+    const f = String(format);
+    let fn = null;
+    if (f === 'gzip') fn = isDecomp ? nat.gunzip : nat.gzip;
+    else if (f === 'deflate') fn = isDecomp ? nat.inflate : nat.deflate;
+    else if (f === 'deflate-raw') fn = isDecomp ? nat.inflateRaw : nat.deflateRaw;
+    else throw new TypeError('Unsupported compression format: ' + f);
+    const chunks = [];
+    let total = 0;
+    return new TransformStream({
+      transform(chunk) {
+        const u8 = toUint8View(chunk);
+        chunks.push(u8.slice());
+        total += u8.byteLength;
+      },
+      flush(ctrl) {
+        const all = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) { all.set(c, off); off += c.byteLength; }
+        const res = fn(all);
+        const out = new Uint8Array(res.byteLength);
+        out.set(res);
+        if (out.byteLength > 0) ctrl.enqueue(out);
+      }
+    });
+  }
+
+  class CompressionStream {
+    constructor(format) {
+      const ts = makeCodecTransform(format, false);
+      this.readable = ts.readable;
+      this.writable = ts.writable;
+    }
+  }
+  CompressionStream.prototype[Symbol.toStringTag] = 'CompressionStream';
+
+  class DecompressionStream {
+    constructor(format) {
+      const ts = makeCodecTransform(format, true);
+      this.readable = ts.readable;
+      this.writable = ts.writable;
+    }
+  }
+  DecompressionStream.prototype[Symbol.toStringTag] = 'DecompressionStream';
+
+  // --- Web Crypto API (CryptoKey & SubtleCrypto) ---
+  function normAlg(a) {
+    if (typeof a === 'string') return { name: a };
+    if (a && typeof a === 'object' && typeof a.name === 'string') return a;
+    throw new TypeError('Invalid algorithm');
+  }
+  function normAlgName(a) {
+    const s = normAlg(a).name.toUpperCase();
+    if (s === 'ED25519') return 'Ed25519';
+    if (s === 'RSASSA-PKCS1-V1_5') return 'RSASSA-PKCS1-v1_5';
+    return s;
+  }
+  function normHashName(h) {
+    const s = normAlg(h).name.toUpperCase();
+    if (s === 'SHA-1' || s === 'SHA-256' || s === 'SHA-384' || s === 'SHA-512') return s;
+    throw new DOMException('Unsupported hash algorithm: ' + s, 'NotSupportedError');
+  }
+
+  class CryptoKey {
+    constructor(id, type, extractable, algorithm, usages) {
+      this._kid = id;
+      this.type = type;
+      this.extractable = !!extractable;
+      this.algorithm = algorithm;
+      this.usages = Array.from(usages || []);
+    }
+  }
+  CryptoKey.prototype[Symbol.toStringTag] = 'CryptoKey';
+
+  function requireUsage(key, usage) {
+    if (!(key instanceof CryptoKey))
+      throw new TypeError('Expected a CryptoKey');
+    if (!key.usages.includes(usage))
+      throw new DOMException('Key does not support ' + usage, 'InvalidAccessError');
+  }
+
+  const subtle = {
+    async digest(algorithm, data) {
+      return nat.digest(normHashName(algorithm), toUint8View(data));
+    },
+    async generateKey(algorithm, extractable, keyUsages) {
+      const ao = normAlg(algorithm);
+      const name = normAlgName(ao);
+      const usages = Array.from(keyUsages || []);
+      if (name === 'HMAC') {
+        const hash = normHashName(ao.hash);
+        const len = ao.length !== undefined ? Number(ao.length) : (hash === 'SHA-384' || hash === 'SHA-512' ? 1024 : 512);
+        const kid = nat.genKey(name, hash, len);
+        return new CryptoKey(kid, 'secret', extractable, { name: 'HMAC', hash: { name: hash }, length: len }, usages);
+      }
+      if (name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') {
+        const len = Number(ao.length);
+        const kid = nat.genKey(name, '', len);
+        return new CryptoKey(kid, 'secret', extractable, { name, length: len }, usages);
+      }
+      if (name === 'Ed25519') {
+        const pair = nat.genKey(name, '', 0);
+        const pubU = usages.filter((u) => u === 'verify');
+        const privU = usages.filter((u) => u === 'sign');
+        return {
+          publicKey: new CryptoKey(pair[0], 'public', true, { name: 'Ed25519' }, pubU),
+          privateKey: new CryptoKey(pair[1], 'private', extractable, { name: 'Ed25519' }, privU)
+        };
+      }
+      if (name === 'RSASSA-PKCS1-v1_5') {
+        const hash = normHashName(ao.hash);
+        const modLen = Number(ao.modulusLength || 2048);
+        const pubExp = ao.publicExponent ? toUint8View(ao.publicExponent).slice() : new Uint8Array([1, 0, 1]);
+        const pair = nat.genKey(name, hash, modLen);
+        const algObj = { name, modulusLength: modLen, publicExponent: pubExp, hash: { name: hash } };
+        const pubU = usages.filter((u) => u === 'verify');
+        const privU = usages.filter((u) => u === 'sign');
+        return {
+          publicKey: new CryptoKey(pair[0], 'public', true, algObj, pubU),
+          privateKey: new CryptoKey(pair[1], 'private', extractable, algObj, privU)
+        };
+      }
+      throw new DOMException('Unsupported generateKey algorithm: ' + name, 'NotSupportedError');
+    },
+    async importKey(format, keyData, algorithm, extractable, keyUsages) {
+      const fmt = String(format).toLowerCase();
+      const ao = normAlg(algorithm);
+      const name = normAlgName(ao);
+      const hash = (name === 'HMAC' || name === 'RSASSA-PKCS1-v1_5') ? normHashName(ao.hash) : '';
+      const rawData = fmt === 'jwk' ? keyData : toUint8View(keyData);
+      const res = nat.importKey(fmt, rawData, name, hash);
+      const kid = res[0], type = res[1], bits = res[2];
+      let algObj;
+      if (name === 'HMAC') algObj = { name, hash: { name: hash }, length: bits };
+      else if (name === 'AES-GCM' || name === 'AES-CBC' || name === 'AES-CTR') algObj = { name, length: bits };
+      else if (name === 'RSASSA-PKCS1-v1_5') algObj = { name, hash: { name: hash } };
+      else algObj = { name };
+      return new CryptoKey(kid, type, extractable, algObj, keyUsages);
+    },
+    async exportKey(format, key) {
+      if (!(key instanceof CryptoKey)) throw new TypeError('Expected a CryptoKey');
+      if (!key.extractable) throw new DOMException('Key is not extractable', 'InvalidAccessError');
+      const fmt = String(format).toLowerCase();
+      const out = nat.exportKey(fmt, key._kid);
+      if (fmt === 'jwk' && out && typeof out === 'object') {
+        out.ext = true;
+        out.key_ops = key.usages.slice();
+        const an = key.algorithm.name;
+        if (an === 'HMAC') {
+          const hn = key.algorithm.hash.name;
+          out.alg = hn === 'SHA-1' ? 'HS1' : hn === 'SHA-256' ? 'HS256' : hn === 'SHA-384' ? 'HS384' : 'HS512';
+        } else if (an === 'AES-GCM' || an === 'AES-CBC' || an === 'AES-CTR') {
+          const suf = an.slice(4);
+          out.alg = 'A' + key.algorithm.length + suf;
+        } else if (an === 'RSASSA-PKCS1-v1_5') {
+          const hn = key.algorithm.hash.name;
+          out.alg = hn === 'SHA-1' ? 'RS1' : hn === 'SHA-256' ? 'RS256' : hn === 'SHA-384' ? 'RS384' : 'RS512';
+        } else if (an === 'Ed25519') {
+          out.alg = 'EdDSA';
+        }
+      }
+      return out;
+    },
+    async sign(algorithm, key, data) {
+      requireUsage(key, 'sign');
+      const name = normAlgName(algorithm);
+      if (name !== key.algorithm.name)
+        throw new DOMException('Algorithm mismatch', 'InvalidAccessError');
+      return nat.sign(key._kid, toUint8View(data));
+    },
+    async verify(algorithm, key, signature, data) {
+      requireUsage(key, 'verify');
+      const name = normAlgName(algorithm);
+      if (name !== key.algorithm.name)
+        throw new DOMException('Algorithm mismatch', 'InvalidAccessError');
+      return nat.verify(key._kid, toUint8View(signature), toUint8View(data));
+    },
+    async encrypt(algorithm, key, data) {
+      requireUsage(key, 'encrypt');
+      const ao = normAlg(algorithm);
+      const name = normAlgName(ao);
+      if (name !== key.algorithm.name)
+        throw new DOMException('Algorithm mismatch', 'InvalidAccessError');
+      const iv = name === 'AES-CTR' ? toUint8View(ao.counter) : toUint8View(ao.iv);
+      const aad = ao.additionalData !== undefined ? toUint8View(ao.additionalData) : null;
+      const tagLen = ao.tagLength !== undefined ? Number(ao.tagLength) : 128;
+      return nat.encrypt(key._kid, iv, toUint8View(data), aad, tagLen);
+    },
+    async decrypt(algorithm, key, data) {
+      requireUsage(key, 'decrypt');
+      const ao = normAlg(algorithm);
+      const name = normAlgName(ao);
+      if (name !== key.algorithm.name)
+        throw new DOMException('Algorithm mismatch', 'InvalidAccessError');
+      const iv = name === 'AES-CTR' ? toUint8View(ao.counter) : toUint8View(ao.iv);
+      const aad = ao.additionalData !== undefined ? toUint8View(ao.additionalData) : null;
+      const tagLen = ao.tagLength !== undefined ? Number(ao.tagLength) : 128;
+      return nat.decrypt(key._kid, iv, toUint8View(data), aad, tagLen);
+    },
+    async deriveBits(algorithm, baseKey, length) {
+      requireUsage(baseKey, 'deriveBits');
+      const ao = normAlg(algorithm);
+      const name = normAlgName(ao);
+      if (name !== 'PBKDF2' || baseKey.algorithm.name !== 'PBKDF2')
+        throw new DOMException('Unsupported deriveBits algorithm: ' + name, 'NotSupportedError');
+      return nat.deriveBits(baseKey._kid, toUint8View(ao.salt), Number(ao.iterations), normHashName(ao.hash), Number(length));
+    },
+    async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
+      requireUsage(baseKey, 'deriveKey');
+      const ao = normAlg(algorithm);
+      const name = normAlgName(ao);
+      if (name !== 'PBKDF2' || baseKey.algorithm.name !== 'PBKDF2')
+        throw new DOMException('Unsupported deriveKey algorithm: ' + name, 'NotSupportedError');
+      const dk = normAlg(derivedKeyType);
+      const dkName = normAlgName(dk);
+      let bitLen = dk.length !== undefined ? Number(dk.length) : 0;
+      if (!bitLen && dkName === 'HMAC') {
+        const hn = normHashName(dk.hash);
+        bitLen = (hn === 'SHA-384' || hn === 'SHA-512') ? 1024 : 512;
+      }
+      const bits = nat.deriveBits(baseKey._kid, toUint8View(ao.salt), Number(ao.iterations), normHashName(ao.hash), bitLen);
+      return this.importKey('raw', bits, dk, extractable, keyUsages);
+    }
+  };
+  subtle[Symbol.toStringTag] = 'SubtleCrypto';
+
+  return { Blob, File, FormData, CompressionStream, DecompressionStream, CryptoKey, subtle };
+})
+)JS";
+
+[[gnu::noinline, gnu::cold]] void JSRuntime::ensureWebRound5Globals() {
+  Tier1State& t = getTier1(this);
+  if (t.webRound5Val != JS_UNDEF)
+    return;
+  ensureWebStreams();
+  bool prevLazy = lazyGlobalsReady;
+  bool prevGc = gcEnabled;
+  lazyGlobalsReady = false;
+  gcEnabled = false;
+  if (t.subtleNativeVal == JS_UNDEF) {
+    JSObject* no = newObject(0, objProto);
+    auto addM = [&](const char* nm, JSNativeFn fn) {
+      setObjProp(no, internProp(nm), fromPtr(TAG_FUNC, newClosure(nullptr, fn)));
+    };
+    addM("gzip", natZlibGzipSync);
+    addM("gunzip", natZlibGunzipSync);
+    addM("deflate", natZlibDeflateSync);
+    addM("inflate", natZlibInflateSync);
+    addM("deflateRaw", natZlibDeflateRawSync);
+    addM("inflateRaw", natZlibInflateRawSync);
+    addM("digest", natSubtleDigest);
+    addM("genKey", natSubtleGenKey);
+    addM("importKey", natSubtleImportKey);
+    addM("exportKey", natSubtleExportKey);
+    addM("sign", natSubtleSign);
+    addM("verify", natSubtleVerify);
+    addM("encrypt", natSubtleEncrypt);
+    addM("decrypt", natSubtleDecrypt);
+    addM("deriveBits", natSubtleDeriveBits);
+    t.subtleNativeVal = fromPtr(TAG_OBJ, no);
+  }
+  gcEnabled = true;
+  JSVal factory = evalSource(kWebRound5BootstrapJs, true);
+  JSVal roots[2] = {t.subtleNativeVal, factory};
+  GcFrame gf{gcTop, roots, 2};
+  gcTop = &gf;
+  JSVal res = call(factory, JS_UNDEF, &roots[0], 1);
+  t.webRound5Val = res;
+  if (isTag(res, TAG_OBJ)) {
+    JSObject* o = asPtr<JSObject>(res);
+    globals[internGlobal("Blob")] = getObjProp(o, internProp("Blob"));
+    globals[internGlobal("File")] = getObjProp(o, internProp("File"));
+    globals[internGlobal("FormData")] = getObjProp(o, internProp("FormData"));
+    globals[internGlobal("CompressionStream")] = getObjProp(o, internProp("CompressionStream"));
+    globals[internGlobal("DecompressionStream")] = getObjProp(o, internProp("DecompressionStream"));
+    globals[internGlobal("CryptoKey")] = getObjProp(o, internProp("CryptoKey"));
+    t.subtleCryptoVal = getObjProp(o, internProp("subtle"));
+  }
+  gcTop = gf.prev;
+  lazyGlobalsReady = prevLazy;
+  gcEnabled = prevGc;
+}
+
+[[gnu::noinline, gnu::cold]] JSVal JSRuntime::getWebCryptoSubtle() {
+  ensureWebRound5Globals();
+  return getTier1(this).subtleCryptoVal;
 }
 
 static void attachFsTier1Exts(JSRuntime* rt) {
