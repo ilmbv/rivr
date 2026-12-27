@@ -10042,6 +10042,1667 @@ __attribute__((noinline, cold)) static int runJvmCore4Tests(bool verifyIr, bool 
   return 0;
 }
 
+__attribute__((noinline, cold)) static int runJvmCore5Tests(bool verifyIr, bool dumpIr) {
+  // 1. Offline loopback TLS (SSLSocket / SSLServerSocket / SSLContext / SSLSession), HTTPS (HttpsURLConnection + HttpClient),
+  //    UDP (DatagramSocket / DatagramPacket / DatagramChannel), NetworkInterface, and FileChannel (lock / transferTo / transferFrom / map).
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    // Helper Runnable: TLS echo server (1 connection: reads line, replies "pong-tls\n")
+    {
+      ClassWriter srv("Core5TlsEchoSrv", "java/lang/Object");
+      srv.addInterface("java/lang/Runnable");
+      srv.addField(0x0001, "ss", "Ljavax/net/ssl/SSLServerSocket;");
+      uint16_t fSs = srv.f("Core5TlsEchoSrv.ss:Ljavax/net/ssl/SSLServerSocket;");
+      uint16_t mObjInit = srv.m("java/lang/Object.<init>:()V");
+      uint16_t mAcc = srv.m("javax/net/ssl/SSLServerSocket.accept:()Ljava/net/Socket;");
+      uint16_t cSslSock = srv.addClass("javax/net/ssl/SSLSocket");
+      uint16_t mHs = srv.m("javax/net/ssl/SSLSocket.startHandshake:()V");
+      uint16_t mIn = srv.m("javax/net/ssl/SSLSocket.getInputStream:()Ljava/io/InputStream;");
+      uint16_t mOut = srv.m("javax/net/ssl/SSLSocket.getOutputStream:()Ljava/io/OutputStream;");
+      uint16_t mClose = srv.m("javax/net/ssl/SSLSocket.close:()V");
+      uint16_t cIsr = srv.addClass("java/io/InputStreamReader"), cBr = srv.addClass("java/io/BufferedReader");
+      uint16_t mIsrInit = srv.m("java/io/InputStreamReader.<init>:(Ljava/io/InputStream;)V");
+      uint16_t mBrInit = srv.m("java/io/BufferedReader.<init>:(Ljava/io/Reader;)V");
+      uint16_t mBrRl = srv.m("java/io/BufferedReader.readLine:()Ljava/lang/String;");
+      uint16_t mStrEq = srv.m("java/lang/String.equals:(Ljava/lang/Object;)Z");
+      uint16_t mStrBytes = srv.m("java/lang/String.getBytes:()[B");
+      uint16_t mOsWr = srv.m("java/io/OutputStream.write:([B)V");
+      uint16_t mOsFl = srv.m("java/io/OutputStream.flush:()V");
+      uint16_t sPing = srv.addString("ping-tls"), sPong = srv.addString("pong-tls\n"), sBad = srv.addString("bad\n");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mObjInit);
+        c.put({0x2a, 0x2b});
+        c.pf(fSs);
+        c.u1(0xb1);
+        srv.addMethod(0x0001, "<init>", "(Ljavax/net/ssl/SSLServerSocket;)V", 2, 2, c);
+      }
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.gf(fSs);
+        c.iv(mAcc);
+        c.op2(0xc0, cSslSock);
+        c.put({0x4c, 0x2b});
+        c.iv(mHs);
+        c.op2(0xbb, cBr);
+        c.u1(0x59);
+        c.op2(0xbb, cIsr);
+        c.put({0x59, 0x2b});
+        c.iv(mIn);
+        c.isp(mIsrInit);
+        c.isp(mBrInit);
+        c.iv(mBrRl);
+        c.ldc(sPing);
+        c.iv(mStrEq);
+        size_t neq = c.br(0x99);
+        c.u1(0x2b);
+        c.iv(mOut);
+        c.u1(0x59);
+        c.ldc(sPong);
+        c.iv(mStrBytes);
+        c.iv(mOsWr);
+        c.iv(mOsFl);
+        size_t done = c.br(0xa7);
+        c.patchBrHere(neq);
+        c.u1(0x2b);
+        c.iv(mOut);
+        c.ldc(sBad);
+        c.iv(mStrBytes);
+        c.iv(mOsWr);
+        c.patchBrHere(done);
+        c.u1(0x2b);
+        c.iv(mClose);
+        c.u1(0xb1);
+        srv.addMethod(0x0001, "run", "()V", 6, 3, c);
+      }
+      if (!srv.loadInto(rt))
+        return fprintf(stderr, "FAIL Core5TlsEchoSrv load\n"), 1;
+    }
+
+    // Helper Runnable: HTTPS/1.1 server (serves 2 requests over SSLServerSocket)
+    {
+      ClassWriter hsrv("Core5HttpsSrv", "java/lang/Object");
+      hsrv.addInterface("java/lang/Runnable");
+      hsrv.addField(0x0001, "ss", "Ljavax/net/ssl/SSLServerSocket;");
+      uint16_t fSs = hsrv.f("Core5HttpsSrv.ss:Ljavax/net/ssl/SSLServerSocket;");
+      uint16_t mObjInit = hsrv.m("java/lang/Object.<init>:()V");
+      uint16_t mAcc = hsrv.m("javax/net/ssl/SSLServerSocket.accept:()Ljava/net/Socket;");
+      uint16_t cSslSock = hsrv.addClass("javax/net/ssl/SSLSocket");
+      uint16_t mIn = hsrv.m("javax/net/ssl/SSLSocket.getInputStream:()Ljava/io/InputStream;");
+      uint16_t mOut = hsrv.m("javax/net/ssl/SSLSocket.getOutputStream:()Ljava/io/OutputStream;");
+      uint16_t mClose = hsrv.m("javax/net/ssl/SSLSocket.close:()V");
+      uint16_t cIsr = hsrv.addClass("java/io/InputStreamReader"), cBr = hsrv.addClass("java/io/BufferedReader");
+      uint16_t mIsrInit = hsrv.m("java/io/InputStreamReader.<init>:(Ljava/io/InputStream;)V");
+      uint16_t mBrInit = hsrv.m("java/io/BufferedReader.<init>:(Ljava/io/Reader;)V");
+      uint16_t mBrRl = hsrv.m("java/io/BufferedReader.readLine:()Ljava/lang/String;");
+      uint16_t mStrLen = hsrv.m("java/lang/String.length:()I");
+      uint16_t mStrCont = hsrv.m("java/lang/String.contains:(Ljava/lang/CharSequence;)Z");
+      uint16_t mStrBytes = hsrv.m("java/lang/String.getBytes:()[B");
+      uint16_t mOsWr = hsrv.m("java/io/OutputStream.write:([B)V");
+      uint16_t sHc = hsrv.addString("/hc");
+      uint16_t sResp1 = hsrv.addString("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nok-https");
+      uint16_t sResp2 = hsrv.addString("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nok-hc");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mObjInit);
+        c.put({0x2a, 0x2b});
+        c.pf(fSs);
+        c.u1(0xb1);
+        hsrv.addMethod(0x0001, "<init>", "(Ljavax/net/ssl/SSLServerSocket;)V", 2, 2, c);
+      }
+      {
+        ByteBuf c;
+        c.put({0x03, 0x3c});  // int i = 0
+        size_t loopTop = c.b.size();
+        c.put({0x1b, 0x05});  // i < 2
+        size_t loopEnd = c.br(0xa2);
+        c.u1(0x2a);
+        c.gf(fSs);
+        c.iv(mAcc);
+        c.op2(0xc0, cSslSock);
+        c.u1(0x4d);  // loc2 = sock
+        c.op2(0xbb, cBr);
+        c.u1(0x59);
+        c.op2(0xbb, cIsr);
+        c.put({0x59, 0x2c});
+        c.iv(mIn);
+        c.isp(mIsrInit);
+        c.isp(mBrInit);
+        c.put({0x4e, 0x2d});  // loc3 = br
+        c.iv(mBrRl);
+        c.put({0x3a, 4});  // loc4 = reqLine
+        size_t hdrLoop = c.b.size();
+        c.u1(0x2d);
+        c.iv(mBrRl);
+        c.u1(0x59);
+        size_t hdrEnd1 = c.br(0xc6);
+        c.iv(mStrLen);
+        size_t hdrMore = c.br(0x9a);
+        size_t hdrDone = c.br(0xa7);
+        c.patchBrHere(hdrEnd1);
+        c.u1(0x57);
+        size_t hdrDone2 = c.br(0xa7);
+        c.patchBrHere(hdrMore);
+        size_t back = c.br(0xa7);
+        c.patchBr(back, hdrLoop);
+        c.patchBrHere(hdrDone);
+        c.patchBrHere(hdrDone2);
+        c.put({0x19, 4});
+        c.ldc(sHc);
+        c.iv(mStrCont);
+        size_t isFirst = c.br(0x99);
+        c.u1(0x2c);
+        c.iv(mOut);
+        c.ldc(sResp2);
+        c.iv(mStrBytes);
+        c.iv(mOsWr);
+        size_t afterWr = c.br(0xa7);
+        c.patchBrHere(isFirst);
+        c.u1(0x2c);
+        c.iv(mOut);
+        c.ldc(sResp1);
+        c.iv(mStrBytes);
+        c.iv(mOsWr);
+        c.patchBrHere(afterWr);
+        c.u1(0x2c);
+        c.iv(mClose);
+        c.put({0x84, 1, 1});
+        size_t goTop = c.br(0xa7);
+        c.patchBr(goTop, loopTop);
+        c.patchBrHere(loopEnd);
+        c.u1(0xb1);
+        hsrv.addMethod(0x0001, "run", "()V", 6, 5, c);
+      }
+      if (!hsrv.loadInto(rt))
+        return fprintf(stderr, "FAIL Core5HttpsSrv load\n"), 1;
+    }
+
+    ClassWriter cw("Core5TlsNetNioTest", "java/lang/Object");
+    uint16_t cSrv = cw.addClass("Core5TlsEchoSrv"), cHsrv = cw.addClass("Core5HttpsSrv");
+    uint16_t cTh = cw.addClass("java/lang/Thread"), cSslSock = cw.addClass("javax/net/ssl/SSLSocket");
+    uint16_t cSslSrv = cw.addClass("javax/net/ssl/SSLServerSocket"), cHttpsConn = cw.addClass("javax/net/ssl/HttpsURLConnection");
+    uint16_t cStr = cw.addClass("java/lang/String"), cIsr = cw.addClass("java/io/InputStreamReader");
+    uint16_t cBr = cw.addClass("java/io/BufferedReader"), cUrl = cw.addClass("java/net/URL");
+    uint16_t cDs = cw.addClass("java/net/DatagramSocket"), cDp = cw.addClass("java/net/DatagramPacket");
+    uint16_t cIsa = cw.addClass("java/net/InetSocketAddress"), cOpenOpt = cw.addClass("java/nio/file/OpenOption");
+    uint16_t mSrvInit = cw.m("Core5TlsEchoSrv.<init>:(Ljavax/net/ssl/SSLServerSocket;)V");
+    uint16_t mHsrvInit = cw.m("Core5HttpsSrv.<init>:(Ljavax/net/ssl/SSLServerSocket;)V");
+    uint16_t mThInit = cw.m("java/lang/Thread.<init>:(Ljava/lang/Runnable;)V");
+    uint16_t mThStart = cw.m("java/lang/Thread.start:()V"), mThJoin = cw.m("java/lang/Thread.join:()V");
+    uint16_t mCtxDef = cw.m("javax/net/ssl/SSLContext.getDefault:()Ljavax/net/ssl/SSLContext;");
+    uint16_t mCtxInst = cw.m("javax/net/ssl/SSLContext.getInstance:(Ljava/lang/String;)Ljavax/net/ssl/SSLContext;");
+    uint16_t mCtxInit = cw.m("javax/net/ssl/SSLContext.init:([Ljavax/net/ssl/KeyManager;[Ljavax/net/ssl/TrustManager;Ljava/security/SecureRandom;)V");
+    uint16_t mCtxSsf = cw.m("javax/net/ssl/SSLContext.getServerSocketFactory:()Ljavax/net/ssl/SSLServerSocketFactory;");
+    uint16_t mCtxSf = cw.m("javax/net/ssl/SSLContext.getSocketFactory:()Ljavax/net/ssl/SSLSocketFactory;");
+    uint16_t mSsfCreate = cw.m("javax/net/ssl/SSLServerSocketFactory.createServerSocket:(I)Ljava/net/ServerSocket;");
+    uint16_t mSfCreate = cw.m("javax/net/ssl/SSLSocketFactory.createSocket:(Ljava/lang/String;I)Ljava/net/Socket;");
+    uint16_t mSssPort = cw.m("javax/net/ssl/SSLServerSocket.getLocalPort:()I");
+    uint16_t mSssClose = cw.m("javax/net/ssl/SSLServerSocket.close:()V");
+    uint16_t mSsProtos = cw.m("javax/net/ssl/SSLSocket.setEnabledProtocols:([Ljava/lang/String;)V");
+    uint16_t mSsHs = cw.m("javax/net/ssl/SSLSocket.startHandshake:()V");
+    uint16_t mSsSess = cw.m("javax/net/ssl/SSLSocket.getSession:()Ljavax/net/ssl/SSLSession;");
+    uint16_t mSsIn = cw.m("javax/net/ssl/SSLSocket.getInputStream:()Ljava/io/InputStream;");
+    uint16_t mSsOut = cw.m("javax/net/ssl/SSLSocket.getOutputStream:()Ljava/io/OutputStream;");
+    uint16_t mSsClose = cw.m("javax/net/ssl/SSLSocket.close:()V");
+    uint16_t mSesProto = cw.m("javax/net/ssl/SSLSession.getProtocol:()Ljava/lang/String;");
+    uint16_t mSesCip = cw.m("javax/net/ssl/SSLSession.getCipherSuite:()Ljava/lang/String;");
+    uint16_t mSesPort = cw.m("javax/net/ssl/SSLSession.getPeerPort:()I");
+    uint16_t mIsrInit = cw.m("java/io/InputStreamReader.<init>:(Ljava/io/InputStream;)V");
+    uint16_t mBrInit = cw.m("java/io/BufferedReader.<init>:(Ljava/io/Reader;)V");
+    uint16_t mBrRl = cw.m("java/io/BufferedReader.readLine:()Ljava/lang/String;");
+    uint16_t mOsWr = cw.m("java/io/OutputStream.write:([B)V");
+    uint16_t mStrBytes = cw.m("java/lang/String.getBytes:()[B"), mStrEq = cw.m("java/lang/String.equals:(Ljava/lang/Object;)Z");
+    uint16_t mStrSw = cw.m("java/lang/String.startsWith:(Ljava/lang/String;)Z"), mStrLen = cw.m("java/lang/String.length:()I");
+    uint16_t mStrValI = cw.m("java/lang/String.valueOf:(I)Ljava/lang/String;"), mStrCat = cw.m("java/lang/String.concat:(Ljava/lang/String;)Ljava/lang/String;");
+    uint16_t mStrInitB = cw.m("java/lang/String.<init>:([BII)V");
+    uint16_t mUrlInit = cw.m("java/net/URL.<init>:(Ljava/lang/String;)V"), mUrlOpen = cw.m("java/net/URL.openConnection:()Ljava/net/URLConnection;");
+    uint16_t mHcCode = cw.m("javax/net/ssl/HttpsURLConnection.getResponseCode:()I");
+    uint16_t mHcCip = cw.m("javax/net/ssl/HttpsURLConnection.getCipherSuite:()Ljava/lang/String;");
+    uint16_t mHcIn = cw.m("javax/net/ssl/HttpsURLConnection.getInputStream:()Ljava/io/InputStream;");
+    uint16_t mUriCreate = cw.m("java/net/URI.create:(Ljava/lang/String;)Ljava/net/URI;");
+    uint16_t mHttpNew = cw.m("java/net/http/HttpClient.newHttpClient:()Ljava/net/http/HttpClient;");
+    uint16_t mHttpSend = cw.m("java/net/http/HttpClient.send:(Ljava/net/http/HttpRequest;Ljava/net/http/HttpResponse$BodyHandler;)Ljava/net/http/HttpResponse;");
+    uint16_t mReqNb = cw.m("java/net/http/HttpRequest.newBuilder:(Ljava/net/URI;)Ljava/net/http/HttpRequest$Builder;");
+    uint16_t mReqBuild = cw.m("java/net/http/HttpRequest$Builder.build:()Ljava/net/http/HttpRequest;");
+    uint16_t mBhStr = cw.m("java/net/http/HttpResponse$BodyHandlers.ofString:()Ljava/net/http/HttpResponse$BodyHandler;");
+    uint16_t mRespCode = cw.m("java/net/http/HttpResponse.statusCode:()I"), mRespBody = cw.m("java/net/http/HttpResponse.body:()Ljava/lang/Object;");
+
+    uint16_t sTls = cw.addString("TLS"), sTls12 = cw.addString("TLSv1.2"), sTls13 = cw.addString("TLSv1.3");
+    uint16_t sLoIp = cw.addString("127.0.0.1"), sPing = cw.addString("ping-tls\n"), sPong = cw.addString("pong-tls");
+    uint16_t sHttpsPre = cw.addString("https://127.0.0.1:"), sPathHi = cw.addString("/hi"), sPathHc = cw.addString("/hc");
+    uint16_t sOkHttps = cw.addString("ok-https"), sOkHc = cw.addString("ok-hc");
+
+    // testTlsAndHttps() -> bits 1|2|4 = 7
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // loc0 = score
+      // bit 1: SSLServerSocket + SSLSocket TLS loopback handshake + SSLSession + echo
+      c.is(mCtxDef);
+      c.iv(mCtxSsf);
+      c.u1(0x03);
+      c.iv(mSsfCreate);
+      c.op2(0xc0, cSslSrv);
+      c.put({0x4c, 0x2b});  // loc1 = ss
+      c.iv(mSssPort);
+      c.u1(0x3d);  // loc2 = port
+      c.op2(0xbb, cTh);
+      c.u1(0x59);
+      c.op2(0xbb, cSrv);
+      c.put({0x59, 0x2b});
+      c.isp(mSrvInit);
+      c.isp(mThInit);
+      c.put({0x4e, 0x2d});  // loc3 = th
+      c.iv(mThStart);
+      c.ldc(sTls);
+      c.is(mCtxInst);
+      c.put({0x59, 0x01, 0x01, 0x01});
+      c.iv(mCtxInit);
+      c.iv(mCtxSf);
+      c.ldc(sLoIp);
+      c.u1(0x1c);
+      c.iv(mSfCreate);
+      c.op2(0xc0, cSslSock);
+      c.put({0x3a, 4, 0x19, 4, 0x05});
+      c.op2(0xbd, cStr);
+      c.put({0x59, 0x03});
+      c.ldc(sTls12);
+      c.put({0x53, 0x59, 0x04});
+      c.ldc(sTls13);
+      c.u1(0x53);
+      c.iv(mSsProtos);
+      c.put({0x19, 4});
+      c.iv(mSsHs);
+      c.put({0x19, 4});
+      c.iv(mSsSess);
+      c.put({0x3a, 5, 0x19, 5});  // loc5 = session
+      c.iv(mSesProto);
+      c.ldc(sTls);
+      c.iv(mStrSw);  // 1
+      c.put({0x19, 5});
+      c.iv(mSesCip);
+      c.iv(mStrLen);
+      size_t okCip = c.br(0x9e);
+      c.put({0x04, 0x60});
+      c.patchBrHere(okCip);
+      c.put({0x19, 5});
+      c.iv(mSesPort);
+      c.u1(0x1c);
+      size_t okPort = c.br(0xa0);
+      c.put({0x04, 0x60});
+      c.patchBrHere(okPort);
+      // Send "ping-tls\n" and read "pong-tls"
+      c.put({0x19, 4});
+      c.iv(mSsOut);
+      c.ldc(sPing);
+      c.iv(mStrBytes);
+      c.iv(mOsWr);
+      c.op2(0xbb, cBr);
+      c.u1(0x59);
+      c.op2(0xbb, cIsr);
+      c.put({0x59, 0x19, 4});
+      c.iv(mSsIn);
+      c.isp(mIsrInit);
+      c.isp(mBrInit);
+      c.iv(mBrRl);
+      c.ldc(sPong);
+      c.iv(mStrEq);
+      c.u1(0x60);  // expected 4
+      c.put({0x19, 4});
+      c.iv(mSsClose);
+      c.u1(0x2d);
+      c.iv(mThJoin);
+      c.u1(0x2b);
+      c.iv(mSssClose);
+      c.u1(0x07);  // 4
+      c.condBit(0, 0xa0, 1);
+
+      // bit 2 & bit 4: Loopback HTTPS via HttpsURLConnection + java.net.http.HttpClient
+      c.is(mCtxDef);
+      c.iv(mCtxSsf);
+      c.u1(0x03);
+      c.iv(mSsfCreate);
+      c.op2(0xc0, cSslSrv);
+      c.put({0x4c, 0x2b});
+      c.iv(mSssPort);
+      c.u1(0x3d);  // loc2 = port
+      c.op2(0xbb, cTh);
+      c.u1(0x59);
+      c.op2(0xbb, cHsrv);
+      c.put({0x59, 0x2b});
+      c.isp(mHsrvInit);
+      c.isp(mThInit);
+      c.put({0x4e, 0x2d});
+      c.iv(mThStart);
+      // loc4 = "https://127.0.0.1:" + port
+      c.ldc(sHttpsPre);
+      c.u1(0x1c);
+      c.is(mStrValI);
+      c.iv(mStrCat);
+      c.put({0x3a, 4});
+      // HttpsURLConnection on /hi
+      c.op2(0xbb, cUrl);
+      c.put({0x59, 0x19, 4});
+      c.ldc(sPathHi);
+      c.iv(mStrCat);
+      c.isp(mUrlInit);
+      c.iv(mUrlOpen);
+      c.op2(0xc0, cHttpsConn);
+      c.put({0x3a, 5, 0x19, 5});
+      c.iv(mHcCode);  // 200
+      c.op2(0xbb, cBr);
+      c.u1(0x59);
+      c.op2(0xbb, cIsr);
+      c.put({0x59, 0x19, 5});
+      c.iv(mHcIn);
+      c.isp(mIsrInit);
+      c.isp(mBrInit);
+      c.iv(mBrRl);
+      c.ldc(sOkHttps);
+      c.iv(mStrEq);  // 1
+      c.u1(0x60);
+      c.put({0x19, 5});
+      c.iv(mHcCip);
+      c.iv(mStrLen);
+      size_t okHc = c.br(0x9e);
+      c.put({0x04, 0x60});
+      c.patchBrHere(okHc);
+      c.put({0x11, 0, 202});
+      c.condBit(0, 0xa0, 2);
+
+      // HttpClient on /hc
+      c.is(mHttpNew);
+      c.put({0x19, 4});
+      c.ldc(sPathHc);
+      c.iv(mStrCat);
+      c.is(mUriCreate);
+      c.is(mReqNb);
+      c.iv(mReqBuild);
+      c.is(mBhStr);
+      c.iv(mHttpSend);
+      c.put({0x3a, 6, 0x19, 6});
+      c.iv(mRespCode);  // 200
+      c.put({0x19, 6});
+      c.iv(mRespBody);
+      c.ldc(sOkHc);
+      c.iv(mStrEq);
+      c.u1(0x60);
+      c.u1(0x2d);
+      c.iv(mThJoin);
+      c.u1(0x2b);
+      c.iv(mSssClose);
+      c.put({0x11, 0, 201});
+      c.condBit(0, 0xa0, 4);
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testTlsAndHttps", "()I", 10, 7, c);
+    }
+
+    // testUdpNetIfNio() -> bits 1|2|4|8 = 15
+    {
+      uint16_t mDsInit = cw.m("java/net/DatagramSocket.<init>:()V");
+      uint16_t mDsPort = cw.m("java/net/DatagramSocket.getLocalPort:()I");
+      uint16_t mDsTmo = cw.m("java/net/DatagramSocket.setSoTimeout:(I)V");
+      uint16_t mDsConn = cw.m("java/net/DatagramSocket.connect:(Ljava/net/InetAddress;I)V");
+      uint16_t mDsSend = cw.m("java/net/DatagramSocket.send:(Ljava/net/DatagramPacket;)V");
+      uint16_t mDsRecv = cw.m("java/net/DatagramSocket.receive:(Ljava/net/DatagramPacket;)V");
+      uint16_t mDsClose = cw.m("java/net/DatagramSocket.close:()V");
+      uint16_t mDpInitR = cw.m("java/net/DatagramPacket.<init>:([BI)V");
+      uint16_t mDpInitS = cw.m("java/net/DatagramPacket.<init>:([BILjava/net/InetAddress;I)V");
+      uint16_t mDpLen = cw.m("java/net/DatagramPacket.getLength:()I");
+      uint16_t mIaLo = cw.m("java/net/InetAddress.getLoopbackAddress:()Ljava/net/InetAddress;");
+      uint16_t mNiByNm = cw.m("java/net/NetworkInterface.getByName:(Ljava/lang/String;)Ljava/net/NetworkInterface;");
+      uint16_t mNiAll = cw.m("java/net/NetworkInterface.getNetworkInterfaces:()Ljava/util/Enumeration;");
+      uint16_t mNiLo = cw.m("java/net/NetworkInterface.isLoopback:()Z");
+      uint16_t mNiUp = cw.m("java/net/NetworkInterface.isUp:()Z");
+      uint16_t mNiNm = cw.m("java/net/NetworkInterface.getName:()Ljava/lang/String;");
+      uint16_t mNiAddrs = cw.m("java/net/NetworkInterface.getInetAddresses:()Ljava/util/Enumeration;");
+      uint16_t mEnHas = cw.im("java/util/Enumeration.hasMoreElements:()Z");
+      uint16_t mDcOpen = cw.m("java/nio/channels/DatagramChannel.open:()Ljava/nio/channels/DatagramChannel;");
+      uint16_t mDcBind = cw.m("java/nio/channels/DatagramChannel.bind:(Ljava/net/SocketAddress;)Ljava/nio/channels/DatagramChannel;");
+      uint16_t mDcLaddr = cw.m("java/nio/channels/DatagramChannel.getLocalAddress:()Ljava/net/SocketAddress;");
+      uint16_t mDcBlock = cw.m("java/nio/channels/DatagramChannel.configureBlocking:(Z)Ljava/nio/channels/SelectableChannel;");
+      uint16_t mDcSend = cw.m("java/nio/channels/DatagramChannel.send:(Ljava/nio/ByteBuffer;Ljava/net/SocketAddress;)I");
+      uint16_t mDcRecv = cw.m("java/nio/channels/DatagramChannel.receive:(Ljava/nio/ByteBuffer;)Ljava/net/SocketAddress;");
+      uint16_t mDcClose = cw.m("java/nio/channels/DatagramChannel.close:()V");
+      uint16_t mIsaInit = cw.m("java/net/InetSocketAddress.<init>:(Ljava/lang/String;I)V");
+      uint16_t mBbWrap = cw.m("java/nio/ByteBuffer.wrap:([B)Ljava/nio/ByteBuffer;");
+      uint16_t mBbAlloc = cw.m("java/nio/ByteBuffer.allocate:(I)Ljava/nio/ByteBuffer;");
+      uint16_t mBbPos = cw.m("java/nio/ByteBuffer.position:()I");
+      uint16_t mBbPutB = cw.m("java/nio/MappedByteBuffer.put:(IB)Ljava/nio/ByteBuffer;");
+      uint16_t mBbGetB = cw.m("java/nio/MappedByteBuffer.get:(I)B");
+      uint16_t mMbbLoad = cw.m("java/nio/MappedByteBuffer.load:()Ljava/nio/MappedByteBuffer;");
+      uint16_t mMbbIsL = cw.m("java/nio/MappedByteBuffer.isLoaded:()Z");
+      uint16_t mMbbForce = cw.m("java/nio/MappedByteBuffer.force:()Ljava/nio/MappedByteBuffer;");
+      uint16_t mPathOf = cw.m("java/nio/file/Path.of:(Ljava/lang/String;[Ljava/lang/String;)Ljava/nio/file/Path;");
+      uint16_t mFcOpen = cw.m("java/nio/channels/FileChannel.open:(Ljava/nio/file/Path;[Ljava/nio/file/OpenOption;)Ljava/nio/channels/FileChannel;");
+      uint16_t mFcWr = cw.m("java/nio/channels/FileChannel.write:(Ljava/nio/ByteBuffer;)I");
+      uint16_t mFcPos0 = cw.m("java/nio/channels/FileChannel.position:(J)Ljava/nio/channels/FileChannel;");
+      uint16_t mFcLock = cw.m("java/nio/channels/FileChannel.tryLock:()Ljava/nio/channels/FileLock;");
+      uint16_t mFlValid = cw.m("java/nio/channels/FileLock.isValid:()Z");
+      uint16_t mFlShared = cw.m("java/nio/channels/FileLock.isShared:()Z");
+      uint16_t mFlRel = cw.m("java/nio/channels/FileLock.release:()V");
+      uint16_t mFcXferTo = cw.m("java/nio/channels/FileChannel.transferTo:(JJLjava/nio/channels/WritableByteChannel;)J");
+      uint16_t mFcXferFrom = cw.m("java/nio/channels/FileChannel.transferFrom:(Ljava/nio/channels/ReadableByteChannel;JJ)J");
+      uint16_t mFcMap = cw.m("java/nio/channels/FileChannel.map:(Ljava/nio/channels/FileChannel$MapMode;JJ)Ljava/nio/MappedByteBuffer;");
+      uint16_t mFcClose = cw.m("java/nio/channels/FileChannel.close:()V");
+      uint16_t mFilesRd = cw.m("java/nio/file/Files.readAllBytes:(Ljava/nio/file/Path;)[B");
+      uint16_t mFilesDel = cw.m("java/nio/file/Files.deleteIfExists:(Ljava/nio/file/Path;)Z");
+      uint16_t fOptRd = cw.f("java/nio/file/StandardOpenOption.READ:Ljava/nio/file/StandardOpenOption;");
+      uint16_t fOptWr = cw.f("java/nio/file/StandardOpenOption.WRITE:Ljava/nio/file/StandardOpenOption;");
+      uint16_t fOptCr = cw.f("java/nio/file/StandardOpenOption.CREATE:Ljava/nio/file/StandardOpenOption;");
+      uint16_t fOptTr = cw.f("java/nio/file/StandardOpenOption.TRUNCATE_EXISTING:Ljava/nio/file/StandardOpenOption;");
+      uint16_t fMmRw = cw.f("java/nio/channels/FileChannel$MapMode.READ_WRITE:Ljava/nio/channels/FileChannel$MapMode;");
+      uint16_t sUdpMsg = cw.addString("udp-ok"), sLo = cw.addString("lo"), sDcMsg = cw.addString("dgram-ch");
+      uint16_t sTmp1 = cw.addString("tmp/rivr_core5_fc1.dat"), sTmp2 = cw.addString("tmp/rivr_core5_fc2.dat");
+      uint16_t sFcData = cw.addString("0123456789ABCDEF");
+
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // loc0 = score
+      // bit 1: DatagramSocket + DatagramPacket loopback send/receive
+      c.newObj(cDs, mDsInit);
+      c.put({0x4c, 0x2b, 0x11, 7, 0xd0});  // setSoTimeout(2000)
+      c.iv(mDsTmo);
+      c.newObj(cDs, mDsInit);
+      c.u1(0x4d);  // loc2 = client
+      c.u1(0x2c);
+      c.is(mIaLo);
+      c.u1(0x2b);
+      c.iv(mDsPort);
+      c.iv(mDsConn);
+      c.ldc(sUdpMsg);
+      c.iv(mStrBytes);
+      c.u1(0x4e);  // loc3 = payload
+      c.op2(0xbb, cDp);
+      c.put({0x59, 0x2d, 0x2d, 0xbe});
+      c.is(mIaLo);
+      c.u1(0x2b);
+      c.iv(mDsPort);
+      c.isp(mDpInitS);
+      c.put({0x3a, 4, 0x2c, 0x19, 4});
+      c.iv(mDsSend);
+      c.put({0x10, 64, 0xbc, 8, 0x3a, 5});  // loc5 = byte[64]
+      c.op2(0xbb, cDp);
+      c.put({0x59, 0x19, 5, 0x10, 64});
+      c.isp(mDpInitR);
+      c.put({0x3a, 6, 0x2b, 0x19, 6});
+      c.iv(mDsRecv);
+      c.op2(0xbb, cStr);
+      c.put({0x59, 0x19, 5, 0x03, 0x19, 6});
+      c.iv(mDpLen);
+      c.isp(mStrInitB);
+      c.ldc(sUdpMsg);
+      c.iv(mStrEq);
+      c.u1(0x2b);
+      c.iv(mDsClose);
+      c.u1(0x2c);
+      c.iv(mDsClose);
+      c.condBit(0, 0x99, 1);
+
+      // bit 2: NetworkInterface (getNetworkInterfaces, getByName("lo"), isLoopback, isUp, getName, getInetAddresses)
+      c.is(mNiAll);
+      c.op2(0xb9, mEnHas);
+      c.put({1, 0});  // 1
+      c.ldc(sLo);
+      c.is(mNiByNm);
+      c.put({0x4c, 0x2b});
+      c.iv(mNiLo);
+      c.put({0x60, 0x2b});
+      c.iv(mNiUp);
+      c.put({0x60, 0x2b});
+      c.iv(mNiNm);
+      c.ldc(sLo);
+      c.iv(mStrEq);
+      c.put({0x60, 0x2b});
+      c.iv(mNiAddrs);
+      c.op2(0xb9, mEnHas);
+      c.put({1, 0, 0x60, 0x08});  // 1+1+1+1+1 = 5
+      c.condBit(0, 0xa0, 2);
+
+      // bit 4: DatagramChannel (open, bind, configureBlocking, send, receive, close)
+      c.is(mDcOpen);
+      c.u1(0x4c);
+      c.u1(0x2b);
+      c.op2(0xbb, cIsa);
+      c.u1(0x59);
+      c.ldc(sLoIp);
+      c.u1(0x03);
+      c.isp(mIsaInit);
+      c.iv(mDcBind);
+      c.put({0x57, 0x2b, 0x03});
+      c.iv(mDcBlock);
+      c.u1(0x57);
+      c.is(mDcOpen);
+      c.u1(0x4d);
+      c.u1(0x2c);
+      c.ldc(sDcMsg);
+      c.iv(mStrBytes);
+      c.is(mBbWrap);
+      c.u1(0x2b);
+      c.iv(mDcLaddr);
+      c.iv(mDcSend);  // 8
+      c.put({0x10, 32});
+      c.is(mBbAlloc);
+      c.put({0x4e, 0x2b, 0x2d});
+      c.iv(mDcRecv);
+      c.u1(0x57);  // sender addr
+      c.u1(0x2d);
+      c.iv(mBbPos);  // 8
+      c.u1(0x60);    // 16
+      c.u1(0x2b);
+      c.iv(mDcClose);
+      c.u1(0x2c);
+      c.iv(mDcClose);
+      c.put({0x10, 16});
+      c.condBit(0, 0xa0, 4);
+
+      // bit 8: FileChannel lock/tryLock + FileLock + transferTo + transferFrom + map/MappedByteBuffer
+      c.put({0x07});
+      c.op2(0xbd, cOpenOpt);
+      c.put({0x59, 0x03});
+      c.op2(0xb2, fOptRd);
+      c.put({0x53, 0x59, 0x04});
+      c.op2(0xb2, fOptWr);
+      c.put({0x53, 0x59, 0x05});
+      c.op2(0xb2, fOptCr);
+      c.put({0x53, 0x59, 0x06});
+      c.op2(0xb2, fOptTr);
+      c.put({0x53, 0x4c});  // loc1 = opts
+      c.ldc(sTmp1);
+      c.u1(0x03);
+      c.op2(0xbd, cStr);
+      c.is(mPathOf);
+      c.u1(0x4d);  // loc2 = p1
+      c.ldc(sTmp2);
+      c.u1(0x03);
+      c.op2(0xbd, cStr);
+      c.is(mPathOf);
+      c.u1(0x4e);  // loc3 = p2
+      c.put({0x2c, 0x2b});
+      c.is(mFcOpen);
+      c.put({0x3a, 4, 0x2d, 0x2b});  // loc4 = fc1
+      c.is(mFcOpen);
+      c.put({0x3a, 5});  // loc5 = fc2
+      c.put({0x19, 4});
+      c.ldc(sFcData);
+      c.iv(mStrBytes);
+      c.is(mBbWrap);
+      c.iv(mFcWr);
+      c.u1(0x57);
+      // lock + isValid + !isShared + release + !isValid
+      c.put({0x19, 4});
+      c.iv(mFcLock);
+      c.put({0x3a, 6, 0x19, 6});  // loc6 = lock
+      c.iv(mFlValid);             // 1
+      c.put({0x19, 6});
+      c.iv(mFlShared);  // 0
+      c.put({0x64, 0x19, 6});
+      c.iv(mFlRel);
+      c.put({0x19, 6});
+      c.iv(mFlValid);  // 0
+      c.u1(0x64);      // 1
+      // transferTo(0, 16, fc2) == 16
+      c.put({0x19, 4, 0x09, 0x10, 16, 0x85, 0x19, 5});
+      c.iv(mFcXferTo);
+      c.put({0x88, 0x60});  // +16 = 17
+      // fc2.position(0); fc1.transferFrom(fc2, 0, 8) == 8
+      c.put({0x19, 5, 0x09});
+      c.iv(mFcPos0);
+      c.put({0x57, 0x19, 4, 0x19, 5, 0x09, 0x10, 8, 0x85});
+      c.iv(mFcXferFrom);
+      c.put({0x88, 0x60});  // +8 = 25
+      // map(READ_WRITE, 0, 16), load(), isLoaded(), put(0, 'Z'), force(), readAllBytes[0] == 'Z'
+      c.put({0x19, 4});
+      c.op2(0xb2, fMmRw);
+      c.put({0x09, 0x10, 16, 0x85});
+      c.iv(mFcMap);
+      c.put({0x3a, 7, 0x19, 7});
+      c.iv(mMbbLoad);
+      c.put({0x57, 0x19, 7});
+      c.iv(mMbbIsL);  // +1 = 26
+      c.put({0x60, 0x19, 7, 0x03, 0x10, 'Z'});
+      c.iv(mBbPutB);
+      c.put({0x57, 0x19, 7});
+      c.iv(mMbbForce);
+      c.put({0x57, 0x19, 7, 0x03});
+      c.iv(mBbGetB);  // 'Z'
+      c.put({0x60, 0x19, 4});
+      c.iv(mFcClose);
+      c.put({0x19, 5});
+      c.iv(mFcClose);
+      c.u1(0x2c);
+      c.is(mFilesRd);
+      c.put({0x03, 0x33, 0x60});  // +'Z'
+      c.u1(0x2c);
+      c.is(mFilesDel);
+      c.put({0x57, 0x2d});
+      c.is(mFilesDel);
+      c.u1(0x57);
+      c.put({0x11, 0, 26 + 'Z' + 'Z'});
+      c.condBit(0, 0xa0, 8);
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testUdpNetIfNio", "()I", 10, 8, c);
+    }
+    if (!cw.loadInto(rt))
+      return fprintf(stderr, "FAIL Core5TlsNetNioTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    JClass* tc = rt.findClass("Core5TlsNetNioTest");
+    if (!runInterpAndJit(rt, tc, "testTlsAndHttps", "()I", 7))
+      return 1;
+    if (!runInterpAndJit(rt, tc, "testUdpNetIfNio", "()I", 15))
+      return 1;
+    gThreadStates.clear();
+    gHeap.freeAll();
+  }
+
+  // 2. Formatter / String.format, Spliterator / Spliterators, Timer / TimerTask, Locale, Currency, Collator, BreakIterator, HexFormat
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    // Helper Consumer: sums Integer items into a static field
+    {
+      ClassWriter cons("Core5SumCons", "java/lang/Object");
+      cons.addInterface("java/util/function/Consumer");
+      cons.addField(0x0001, "sum", "I");
+      uint16_t fSum = cons.f("Core5SumCons.sum:I"), mObjInit = cons.m("java/lang/Object.<init>:()V");
+      uint16_t cInt = cons.addClass("java/lang/Integer"), mIntVal = cons.m("java/lang/Integer.intValue:()I");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mObjInit);
+        c.u1(0xb1);
+        cons.addMethod(0x0001, "<init>", "()V", 1, 1, c);
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a, 0x2a});
+        c.gf(fSum);
+        c.u1(0x2b);
+        c.op2(0xc0, cInt);
+        c.iv(mIntVal);
+        c.u1(0x60);
+        c.pf(fSum);
+        c.u1(0xb1);
+        cons.addMethod(0x0001, "accept", "(Ljava/lang/Object;)V", 3, 2, c);
+      }
+      if (!cons.loadInto(rt))
+        return fprintf(stderr, "FAIL Core5SumCons load\n"), 1;
+    }
+    // Helper TimerTask subclass: increments AtomicInteger + counts down latch
+    {
+      ClassWriter tt("Core5TickTask", "java/util/TimerTask");
+      tt.addField(0x0001, "cnt", "Ljava/util/concurrent/atomic/AtomicInteger;");
+      tt.addField(0x0001, "latch", "Ljava/util/concurrent/CountDownLatch;");
+      uint16_t fCnt = tt.f("Core5TickTask.cnt:Ljava/util/concurrent/atomic/AtomicInteger;");
+      uint16_t fLat = tt.f("Core5TickTask.latch:Ljava/util/concurrent/CountDownLatch;");
+      uint16_t mTtInit = tt.m("java/util/TimerTask.<init>:()V");
+      uint16_t mInc = tt.m("java/util/concurrent/atomic/AtomicInteger.incrementAndGet:()I");
+      uint16_t mCd = tt.m("java/util/concurrent/CountDownLatch.countDown:()V");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mTtInit);
+        c.put({0x2a, 0x2b});
+        c.pf(fCnt);
+        c.put({0x2a, 0x2c});
+        c.pf(fLat);
+        c.u1(0xb1);
+        tt.addMethod(0x0001, "<init>", "(Ljava/util/concurrent/atomic/AtomicInteger;Ljava/util/concurrent/CountDownLatch;)V", 2, 3, c);
+      }
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.gf(fCnt);
+        c.iv(mInc);
+        c.put({0x57, 0x2a});
+        c.gf(fLat);
+        c.iv(mCd);
+        c.u1(0xb1);
+        tt.addMethod(0x0001, "run", "()V", 2, 1, c);
+      }
+      if (!tt.loadInto(rt))
+        return fprintf(stderr, "FAIL Core5TickTask load\n"), 1;
+    }
+
+    ClassWriter cw("Core5FmtUtilTextTest", "java/lang/Object");
+    uint16_t cObj = cw.addClass("java/lang/Object"), cFmt = cw.addClass("java/util/Formatter");
+    uint16_t cCons = cw.addClass("Core5SumCons"), cTick = cw.addClass("Core5TickTask");
+    uint16_t cTimer = cw.addClass("java/util/Timer"), cAi = cw.addClass("java/util/concurrent/atomic/AtomicInteger");
+    uint16_t cCdl = cw.addClass("java/util/concurrent/CountDownLatch");
+    uint16_t mStrFmt = cw.m("java/lang/String.format:(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;");
+    uint16_t mStrEq = cw.m("java/lang/String.equals:(Ljava/lang/Object;)Z");
+    uint16_t mIntBox = cw.m("java/lang/Integer.valueOf:(I)Ljava/lang/Integer;");
+    uint16_t mDblBox = cw.m("java/lang/Double.valueOf:(D)Ljava/lang/Double;");
+    uint16_t mBoolBox = cw.m("java/lang/Boolean.valueOf:(Z)Ljava/lang/Boolean;");
+    uint16_t mLdtOf = cw.m("java/time/LocalDateTime.of:(IIIIII)Ljava/time/LocalDateTime;");
+    uint16_t mFmtInit = cw.m("java/util/Formatter.<init>:()V");
+    uint16_t mFmtFmt = cw.m("java/util/Formatter.format:(Ljava/lang/String;[Ljava/lang/Object;)Ljava/util/Formatter;");
+    uint16_t mFmtToS = cw.m("java/util/Formatter.toString:()Ljava/lang/String;");
+    uint16_t mFmtClose = cw.m("java/util/Formatter.close:()V");
+    uint16_t mSpOf = cw.m("java/util/Spliterators.spliterator:([Ljava/lang/Object;I)Ljava/util/Spliterator;");
+    uint16_t mSpSplit = cw.im("java/util/Spliterator.trySplit:()Ljava/util/Spliterator;");
+    uint16_t mSpEst = cw.im("java/util/Spliterator.estimateSize:()J");
+    uint16_t mSpAdv = cw.im("java/util/Spliterator.tryAdvance:(Ljava/util/function/Consumer;)Z");
+    uint16_t mSpFor = cw.im("java/util/Spliterator.forEachRemaining:(Ljava/util/function/Consumer;)V");
+    uint16_t mConsInit = cw.m("Core5SumCons.<init>:()V"), fConsSum = cw.f("Core5SumCons.sum:I");
+    uint16_t mTmInit = cw.m("java/util/Timer.<init>:()V");
+    uint16_t mTmSched = cw.m("java/util/Timer.schedule:(Ljava/util/TimerTask;J)V");
+    uint16_t mTmPurge = cw.m("java/util/Timer.purge:()I"), mTmCancel = cw.m("java/util/Timer.cancel:()V");
+    uint16_t mTtCancel = cw.m("java/util/TimerTask.cancel:()Z");
+    uint16_t mTickInit = cw.m("Core5TickTask.<init>:(Ljava/util/concurrent/atomic/AtomicInteger;Ljava/util/concurrent/CountDownLatch;)V");
+    uint16_t mAiInit = cw.m("java/util/concurrent/atomic/AtomicInteger.<init>:(I)V");
+    uint16_t mAiGet = cw.m("java/util/concurrent/atomic/AtomicInteger.get:()I");
+    uint16_t mCdlInit = cw.m("java/util/concurrent/CountDownLatch.<init>:(I)V");
+    uint16_t mCdlAwait = cw.m("java/util/concurrent/CountDownLatch.await:()V");
+    uint16_t mLocForTag = cw.m("java/util/Locale.forLanguageTag:(Ljava/lang/String;)Ljava/util/Locale;");
+    uint16_t mLocToTag = cw.m("java/util/Locale.toLanguageTag:()Ljava/lang/String;");
+    uint16_t mLocLang = cw.m("java/util/Locale.getLanguage:()Ljava/lang/String;");
+    uint16_t mLocCtry = cw.m("java/util/Locale.getCountry:()Ljava/lang/String;");
+    uint16_t fLocJp = cw.f("java/util/Locale.JAPAN:Ljava/util/Locale;");
+    uint16_t mCurCode = cw.m("java/util/Currency.getInstance:(Ljava/lang/String;)Ljava/util/Currency;");
+    uint16_t mCurLoc = cw.m("java/util/Currency.getInstance:(Ljava/util/Locale;)Ljava/util/Currency;");
+    uint16_t mCurGetC = cw.m("java/util/Currency.getCurrencyCode:()Ljava/lang/String;");
+    uint16_t mCurSym = cw.m("java/util/Currency.getSymbol:()Ljava/lang/String;");
+    uint16_t mCurFrac = cw.m("java/util/Currency.getDefaultFractionDigits:()I");
+    uint16_t mColInst = cw.m("java/text/Collator.getInstance:()Ljava/text/Collator;");
+    uint16_t mColStrg = cw.m("java/text/Collator.setStrength:(I)V");
+    uint16_t mColCmp = cw.m("java/text/Collator.compare:(Ljava/lang/String;Ljava/lang/String;)I");
+    uint16_t mBiWord = cw.m("java/text/BreakIterator.getWordInstance:()Ljava/text/BreakIterator;");
+    uint16_t mBiChar = cw.m("java/text/BreakIterator.getCharacterInstance:()Ljava/text/BreakIterator;");
+    uint16_t mBiSet = cw.m("java/text/BreakIterator.setText:(Ljava/lang/String;)V");
+    uint16_t mBiFirst = cw.m("java/text/BreakIterator.first:()I");
+    uint16_t mBiNext = cw.m("java/text/BreakIterator.next:()I");
+    uint16_t mBiCur = cw.m("java/text/BreakIterator.current:()I");
+    uint16_t mHfOf = cw.m("java/util/HexFormat.of:()Ljava/util/HexFormat;");
+    uint16_t mHfDel = cw.m("java/util/HexFormat.withDelimiter:(Ljava/lang/String;)Ljava/util/HexFormat;");
+    uint16_t mHfPre = cw.m("java/util/HexFormat.withPrefix:(Ljava/lang/String;)Ljava/util/HexFormat;");
+    uint16_t mHfSuf = cw.m("java/util/HexFormat.withSuffix:(Ljava/lang/String;)Ljava/util/HexFormat;");
+    uint16_t mHfUp = cw.m("java/util/HexFormat.withUpperCase:()Ljava/util/HexFormat;");
+    uint16_t mHfFmt = cw.m("java/util/HexFormat.formatHex:([B)Ljava/lang/String;");
+    uint16_t mHfParse = cw.m("java/util/HexFormat.parseHex:(Ljava/lang/CharSequence;)[B");
+    uint16_t mHfToH = cw.m("java/util/HexFormat.toHexDigits:(I)Ljava/lang/String;");
+    uint16_t mHfFromH = cw.m("java/util/HexFormat.fromHexDigits:(Ljava/lang/CharSequence;)I");
+    uint16_t mHfIsD = cw.m("java/util/HexFormat.isHexDigit:(I)Z");
+    uint16_t mHfFromD = cw.m("java/util/HexFormat.fromHexDigit:(I)I");
+
+    uint16_t sFmt1 = cw.addString("%2$s-%1$s-%<S %3$,d %4$(d %5$#x %6$B %%");
+    uint16_t sExp1 = cw.addString("two-one-ONE 1,234,567 (42) 0x2a TRUE %");
+    uint16_t sOne = cw.addString("one"), sTwo = cw.addString("two");
+    uint16_t sFmtDt = cw.addString("%tF %tT %<tY/%<tm/%<td");
+    uint16_t sExpDt = cw.addString("2026-12-27 14:05:09 2026/12/27");
+    uint16_t sFmt2 = cw.addString("%.2f");
+    uint16_t sExp2 = cw.addString("3.14");
+    uint16_t sTag = cw.addString("de-DE"), sDe = cw.addString("de"), sDE = cw.addString("DE");
+    uint16_t sUsd = cw.addString("USD"), sDollar = cw.addString("$"), sJpy = cw.addString("JPY");
+    uint16_t sCafe1 = cw.addString("cafe"), sCafe2 = cw.addString("caf\xc3\xa9"), sCafe3 = cw.addString("Cafe");
+    uint16_t sWords = cw.addString("hello, world!");
+    uint16_t sCol = cw.addString(":"), sOx = cw.addString("0x"), sH = cw.addString("h");
+    uint16_t sHexExp = cw.addString("0x0Ah:0xFFh"), sHexInt = cw.addString("000000FF");
+    uint16_t dPi = cw.addDouble(3.14159);
+    uint16_t iMil = cw.addInt(1234567);
+
+    // testFormatterAndUtil() -> bits 1|2|4|8|16|32|64 = 127
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // loc0 = score
+      // bit 1: String.format with indexing, relative <, grouping ',', negative '(', '#x', '%B', '%%', and %tF/%tT
+      c.ldc(sFmt1);
+      c.put({0x10, 6});
+      c.op2(0xbd, cObj);
+      c.put({0x59, 0x03});
+      c.ldc(sOne);
+      c.put({0x53, 0x59, 0x04});
+      c.ldc(sTwo);
+      c.put({0x53, 0x59, 0x05});
+      c.ldc(iMil);
+      c.is(mIntBox);
+      c.put({0x53, 0x59, 0x06, 0x10, (uint8_t)-42});
+      c.is(mIntBox);
+      c.put({0x53, 0x59, 0x07, 0x10, 42});
+      c.is(mIntBox);
+      c.put({0x53, 0x59, 0x08, 0x04});
+      c.is(mBoolBox);
+      c.u1(0x53);
+      c.is(mStrFmt);
+      c.ldc(sExp1);
+      c.iv(mStrEq);
+      // Date/time %tF %tT %<tY/%<tm/%<td
+      c.ldc(sFmtDt);
+      c.u1(0x05);
+      c.op2(0xbd, cObj);
+      c.put({0x59, 0x03, 0x11, 7, 0xea, 0x10, 12, 0x10, 27, 0x10, 14, 0x08, 0x10, 9});
+      c.is(mLdtOf);
+      c.put({0x59, 0x4c, 0x53, 0x59, 0x04, 0x2b, 0x53});
+      c.is(mStrFmt);
+      c.ldc(sExpDt);
+      c.iv(mStrEq);
+      c.u1(0x60);
+      // Formatter instance
+      c.newObj(cFmt, mFmtInit);
+      c.put({0x4c, 0x2b});
+      c.ldc(sFmt2);
+      c.u1(0x04);
+      c.op2(0xbd, cObj);
+      c.put({0x59, 0x03});
+      c.op2(0x14, dPi);
+      c.is(mDblBox);
+      c.u1(0x53);
+      c.iv(mFmtFmt);
+      c.iv(mFmtToS);
+      c.ldc(sExp2);
+      c.iv(mStrEq);
+      c.put({0x60, 0x2b});
+      c.iv(mFmtClose);
+      c.u1(0x06);  // 3
+      c.condBit(0, 0xa0, 1);
+
+      // bit 2: Spliterator + Spliterators (trySplit, estimateSize, tryAdvance, forEachRemaining)
+      c.u1(0x07);
+      c.op2(0xbd, cObj);
+      for (uint8_t k = 0; k < 4; k++) {
+        c.put({0x59, (uint8_t)(0x03 + k), 0x10, (uint8_t)((k + 1) * 10)});
+        c.is(mIntBox);
+        c.u1(0x53);
+      }
+      c.put({0x10, 0x10});
+      c.is(mSpOf);
+      c.put({0x4c, 0x2b});  // loc1 = sp1
+      c.op2(0xb9, mSpSplit);
+      c.put({1, 0, 0x4d, 0x2c});  // loc2 = sp2 (first half: 10, 20)
+      c.op2(0xb9, mSpEst);
+      c.put({1, 0, 0x88, 0x2b});  // 2
+      c.op2(0xb9, mSpEst);
+      c.put({1, 0, 0x88, 0x60});  // +2 = 4
+      c.newObj(cCons, mConsInit);
+      c.put({0x4e, 0x2c, 0x2d});
+      c.op2(0xb9, mSpAdv);
+      c.put({2, 0, 0x57, 0x2c, 0x2d});
+      c.op2(0xb9, mSpFor);
+      c.put({2, 0, 0x2b, 0x2d});
+      c.op2(0xb9, mSpFor);
+      c.put({2, 0, 0x2d});
+      c.gf(fConsSum);  // 10+20+30+40 = 100
+      c.put({0x60, 0x10, 104});
+      c.condBit(0, 0xa0, 2);
+
+      // bit 4: Timer & TimerTask (schedule, cancel, purge)
+      c.newObj(cTimer, mTmInit);
+      c.u1(0x4c);  // loc1 = timer
+      c.op2(0xbb, cAi);
+      c.put({0x59, 0x03});
+      c.isp(mAiInit);
+      c.u1(0x4d);  // loc2 = cnt
+      c.op2(0xbb, cCdl);
+      c.put({0x59, 0x04});
+      c.isp(mCdlInit);
+      c.u1(0x4e);  // loc3 = latch
+      // Task 1: runs in 5ms
+      c.op2(0xbb, cTick);
+      c.put({0x59, 0x2c, 0x2d});
+      c.isp(mTickInit);
+      c.put({0x3a, 4, 0x2b, 0x19, 4, 0x08, 0x85});  // 5ms
+      c.iv(mTmSched);
+      // Task 2: scheduled far out (60000ms), then cancelled + purged
+      c.op2(0xbb, cTick);
+      c.put({0x59, 0x2c, 0x2d});
+      c.isp(mTickInit);
+      c.put({0x3a, 5, 0x2b, 0x19, 5, 0x11, 0x75, 0x30, 0x85});
+      c.iv(mTmSched);
+      c.put({0x19, 5});
+      c.iv(mTtCancel);  // 1
+      c.u1(0x2b);
+      c.iv(mTmPurge);  // 1
+      c.put({0x60, 0x2d});
+      c.iv(mCdlAwait);
+      c.u1(0x2c);
+      c.iv(mAiGet);  // 1
+      c.put({0x60, 0x2b});
+      c.iv(mTmCancel);
+      c.u1(0x06);  // 3
+      c.condBit(0, 0xa0, 4);
+
+      // bit 8: Locale + Currency
+      c.ldc(sTag);
+      c.is(mLocForTag);
+      c.put({0x4c, 0x2b});
+      c.iv(mLocToTag);
+      c.ldc(sTag);
+      c.iv(mStrEq);  // 1
+      c.u1(0x2b);
+      c.iv(mLocLang);
+      c.ldc(sDe);
+      c.iv(mStrEq);
+      c.put({0x60, 0x2b});
+      c.iv(mLocCtry);
+      c.ldc(sDE);
+      c.iv(mStrEq);
+      c.u1(0x60);  // 3
+      c.ldc(sUsd);
+      c.is(mCurCode);
+      c.put({0x4c, 0x2b});
+      c.iv(mCurSym);
+      c.ldc(sDollar);
+      c.iv(mStrEq);
+      c.put({0x60, 0x2b});
+      c.iv(mCurFrac);  // +2 = 6
+      c.u1(0x60);
+      c.op2(0xb2, fLocJp);
+      c.is(mCurLoc);
+      c.put({0x4c, 0x2b});
+      c.iv(mCurGetC);
+      c.ldc(sJpy);
+      c.iv(mStrEq);
+      c.put({0x60, 0x2b});
+      c.iv(mCurFrac);  // +0
+      c.put({0x60, 0x10, 7});
+      c.condBit(0, 0xa0, 8);
+
+      // bit 16: Collator (PRIMARY treats "cafe" == "café" == "Cafe"; TERTIARY distinguishes)
+      c.is(mColInst);
+      c.put({0x4c, 0x2b, 0x03});  // PRIMARY = 0
+      c.iv(mColStrg);
+      c.u1(0x2b);
+      c.ldc(sCafe1);
+      c.ldc(sCafe2);
+      c.iv(mColCmp);  // 0
+      c.u1(0x2b);
+      c.ldc(sCafe1);
+      c.ldc(sCafe3);
+      c.iv(mColCmp);              // 0
+      c.put({0x80, 0x2b, 0x05});  // TERTIARY = 2
+      c.iv(mColStrg);
+      c.u1(0x2b);
+      c.ldc(sCafe1);
+      c.ldc(sCafe2);
+      c.iv(mColCmp);  // != 0
+      size_t diffOk = c.br(0x99);
+      c.put({0x04, 0x60});
+      c.patchBrHere(diffOk);
+      c.u1(0x04);
+      c.condBit(0, 0xa0, 16);
+
+      // bit 32: BreakIterator (word & character instances: setText, first, next, current)
+      c.is(mBiWord);
+      c.put({0x4c, 0x2b});
+      c.ldc(sWords);
+      c.iv(mBiSet);
+      c.u1(0x2b);
+      c.iv(mBiFirst);  // 0
+      c.u1(0x2b);
+      c.iv(mBiNext);  // 5 ("hello")
+      c.put({0x60, 0x2b});
+      c.iv(mBiCur);  // 5
+      c.u1(0x60);    // 10
+      c.is(mBiChar);
+      c.put({0x4c, 0x2b});
+      c.ldc(sOne);  // "one" (3 chars)
+      c.iv(mBiSet);
+      c.u1(0x2b);
+      c.iv(mBiFirst);
+      c.u1(0x57);
+      c.u1(0x2b);
+      c.iv(mBiNext);  // 1
+      c.u1(0x60);     // 11
+      c.put({0x10, 11});
+      c.condBit(0, 0xa0, 32);
+
+      // bit 64: HexFormat full API
+      c.is(mHfOf);
+      c.ldc(sCol);
+      c.iv(mHfDel);
+      c.ldc(sOx);
+      c.iv(mHfPre);
+      c.ldc(sH);
+      c.iv(mHfSuf);
+      c.iv(mHfUp);
+      c.put({0x4c, 0x05, 0xbc, 8, 0x59, 0x03, 0x10, 0x0a, 0x54, 0x59, 0x04, 0x10, (uint8_t)0xff, 0x54, 0x4d});
+      c.put({0x2b, 0x2c});
+      c.iv(mHfFmt);
+      c.ldc(sHexExp);
+      c.iv(mStrEq);  // 1
+      c.u1(0x2b);
+      c.ldc(sHexExp);
+      c.iv(mHfParse);
+      c.u1(0xbe);  // +2 = 3
+      c.put({0x60, 0x2b, 0x11, 0, 0xff});
+      c.iv(mHfToH);
+      c.ldc(sHexInt);
+      c.iv(mStrEq);  // +1 = 4
+      c.u1(0x60);
+      c.ldc(sHexInt);
+      c.is(mHfFromH);  // +255 = 259
+      c.put({0x60, 0x10, 'f'});
+      c.is(mHfIsD);  // +1 = 260
+      c.put({0x60, 0x10, 'f'});
+      c.is(mHfFromD);  // +15 = 275
+      c.put({0x60, 0x11, 1, 19});
+      c.condBit(0, 0xa0, 64);
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testFormatterAndUtil", "()I", 10, 7, c);
+    }
+    if (!cw.loadInto(rt))
+      return fprintf(stderr, "FAIL Core5FmtUtilTextTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    JClass* tc = rt.findClass("Core5FmtUtilTextTest");
+    if (!runInterpAndJit(rt, tc, "testFormatterAndUtil", "()I", 127))
+      return 1;
+    gThreadStates.clear();
+    gHeap.freeAll();
+  }
+
+  // 3. Concurrent (ForkJoinPool+RecursiveTask/Action, Phaser, Exchanger, SynchronousQueue, PBQ, ThreadLocalRandom),
+  //    String Java 11-21, ProcessHandle, StackWalker, ScopedValue, SecretKeyFactory(PBKDF2), KeyFactory, MessageDigest.isEqual
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+    // Helper RecursiveTask<Integer>: parallel FibTask(n)
+    {
+      ClassWriter fib("Core5FibTask", "java/util/concurrent/RecursiveTask");
+      fib.addField(0x0001, "n", "I");
+      uint16_t cFib = fib.thisCls, fN = fib.f("Core5FibTask.n:I");
+      uint16_t mRtInit = fib.m("java/util/concurrent/RecursiveTask.<init>:()V");
+      uint16_t mSelfInit = fib.m("Core5FibTask.<init>:(I)V");
+      uint16_t mFork = fib.m("java/util/concurrent/RecursiveTask.fork:()Ljava/util/concurrent/ForkJoinTask;");
+      uint16_t mJoin = fib.m("java/util/concurrent/ForkJoinTask.join:()Ljava/lang/Object;");
+      uint16_t mComp = fib.m("Core5FibTask.compute:()Ljava/lang/Object;");
+      uint16_t cInt = fib.addClass("java/lang/Integer");
+      uint16_t mBox = fib.m("java/lang/Integer.valueOf:(I)Ljava/lang/Integer;"), mUnbox = fib.m("java/lang/Integer.intValue:()I");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mRtInit);
+        c.put({0x2a, 0x1b});
+        c.pf(fN);
+        c.u1(0xb1);
+        fib.addMethod(0x0001, "<init>", "(I)V", 2, 2, c);
+      }
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.gf(fN);
+        c.put({0x59, 0x04});  // if (n <= 1) return Integer.valueOf(n)
+        size_t recurse = c.br(0xa3);
+        c.is(mBox);
+        c.u1(0xb0);
+        c.patchBrHere(recurse);
+        c.u1(0x3c);  // loc1 = n
+        c.op2(0xbb, cFib);
+        c.put({0x59, 0x1b, 0x04, 0x64});
+        c.isp(mSelfInit);
+        c.iv(mFork);
+        c.u1(0x4d);  // loc2 = f1
+        c.op2(0xbb, cFib);
+        c.put({0x59, 0x1b, 0x05, 0x64});
+        c.isp(mSelfInit);
+        c.iv(mComp);
+        c.op2(0xc0, cInt);
+        c.iv(mUnbox);
+        c.u1(0x2c);
+        c.iv(mJoin);
+        c.op2(0xc0, cInt);
+        c.iv(mUnbox);
+        c.u1(0x60);
+        c.is(mBox);
+        c.u1(0xb0);
+        fib.addMethod(0x0001, "compute", "()Ljava/lang/Object;", 5, 3, c);
+      }
+      if (!fib.loadInto(rt))
+        return fprintf(stderr, "FAIL Core5FibTask load\n"), 1;
+    }
+    // Helper Peer Runnable for Phaser + Exchanger + SynchronousQueue
+    {
+      ClassWriter peer("Core5ConcPeer", "java/lang/Object");
+      peer.addInterface("java/lang/Runnable");
+      peer.addField(0x0001, "ph", "Ljava/util/concurrent/Phaser;");
+      peer.addField(0x0001, "ex", "Ljava/util/concurrent/Exchanger;");
+      peer.addField(0x0001, "sq", "Ljava/util/concurrent/SynchronousQueue;");
+      peer.addField(0x0001, "got", "Ljava/lang/String;");
+      uint16_t fPh = peer.f("Core5ConcPeer.ph:Ljava/util/concurrent/Phaser;");
+      uint16_t fEx = peer.f("Core5ConcPeer.ex:Ljava/util/concurrent/Exchanger;");
+      uint16_t fSq = peer.f("Core5ConcPeer.sq:Ljava/util/concurrent/SynchronousQueue;");
+      uint16_t fGot = peer.f("Core5ConcPeer.got:Ljava/lang/String;");
+      uint16_t mObjInit = peer.m("java/lang/Object.<init>:()V");
+      uint16_t mPhArr = peer.m("java/util/concurrent/Phaser.arriveAndAwaitAdvance:()I");
+      uint16_t mPhDereg = peer.m("java/util/concurrent/Phaser.arriveAndDeregister:()I");
+      uint16_t mExEx = peer.m("java/util/concurrent/Exchanger.exchange:(Ljava/lang/Object;)Ljava/lang/Object;");
+      uint16_t mSqPut = peer.m("java/util/concurrent/SynchronousQueue.put:(Ljava/lang/Object;)V");
+      uint16_t cStr = peer.addClass("java/lang/String"), sBeta = peer.addString("beta"), sHandoff = peer.addString("handoff");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mObjInit);
+        c.put({0x2a, 0x2b});
+        c.pf(fPh);
+        c.put({0x2a, 0x2c});
+        c.pf(fEx);
+        c.put({0x2a, 0x2d});
+        c.pf(fSq);
+        c.u1(0xb1);
+        peer.addMethod(0x0001, "<init>", "(Ljava/util/concurrent/Phaser;Ljava/util/concurrent/Exchanger;Ljava/util/concurrent/SynchronousQueue;)V", 2, 4, c);
+      }
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.gf(fPh);
+        c.iv(mPhArr);
+        c.put({0x57, 0x2a, 0x2a});
+        c.gf(fEx);
+        c.ldc(sBeta);
+        c.iv(mExEx);
+        c.op2(0xc0, cStr);
+        c.pf(fGot);
+        c.u1(0x2a);
+        c.gf(fSq);
+        c.ldc(sHandoff);
+        c.iv(mSqPut);
+        c.u1(0x2a);
+        c.gf(fPh);
+        c.iv(mPhDereg);
+        c.put({0x57, 0xb1});
+        peer.addMethod(0x0001, "run", "()V", 3, 1, c);
+      }
+      if (!peer.loadInto(rt))
+        return fprintf(stderr, "FAIL Core5ConcPeer load\n"), 1;
+    }
+    // Helper class for StackWalker.getCallerClass & String.transform & ScopedValue.call/run
+    {
+      ClassWriter hlp("Core5LangHelper", "java/lang/Object");
+      hlp.addInterface("java/util/function/Function");
+      hlp.addInterface("java/util/concurrent/Callable");
+      hlp.addInterface("java/lang/Runnable");
+      hlp.addField(0x0001, "sv", "Ljava/lang/ScopedValue;");
+      hlp.addField(0x0001, "seen", "Ljava/lang/String;");
+      uint16_t fSv = hlp.f("Core5LangHelper.sv:Ljava/lang/ScopedValue;"), fSeen = hlp.f("Core5LangHelper.seen:Ljava/lang/String;");
+      uint16_t mObjInit = hlp.m("java/lang/Object.<init>:()V");
+      uint16_t cStr = hlp.addClass("java/lang/String"), mUpper = hlp.m("java/lang/String.toUpperCase:()Ljava/lang/String;");
+      uint16_t mSvGet = hlp.m("java/lang/ScopedValue.get:()Ljava/lang/Object;");
+      uint16_t mSwInst = hlp.m("java/lang/StackWalker.getInstance:(Ljava/lang/StackWalker$Option;)Ljava/lang/StackWalker;");
+      uint16_t mSwCaller = hlp.m("java/lang/StackWalker.getCallerClass:()Ljava/lang/Class;");
+      uint16_t fOptRet = hlp.f("java/lang/StackWalker$Option.RETAIN_CLASS_REFERENCE:Ljava/lang/StackWalker$Option;");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mObjInit);
+        c.put({0x2a, 0x2b});
+        c.pf(fSv);
+        c.u1(0xb1);
+        hlp.addMethod(0x0001, "<init>", "(Ljava/lang/ScopedValue;)V", 2, 2, c);
+      }
+      {
+        ByteBuf c;
+        c.u1(0x2b);
+        c.op2(0xc0, cStr);
+        c.iv(mUpper);
+        c.u1(0xb0);
+        hlp.addMethod(0x0001, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", 2, 2, c);
+      }
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.gf(fSv);
+        c.iv(mSvGet);
+        c.u1(0xb0);
+        hlp.addMethod(0x0001, "call", "()Ljava/lang/Object;", 2, 1, c);
+      }
+      {
+        ByteBuf c;
+        c.put({0x2a, 0x2a});
+        c.gf(fSv);
+        c.iv(mSvGet);
+        c.op2(0xc0, cStr);
+        c.pf(fSeen);
+        c.u1(0xb1);
+        hlp.addMethod(0x0001, "run", "()V", 2, 1, c);
+      }
+      {
+        ByteBuf c;
+        c.op2(0xb2, fOptRet);
+        c.is(mSwInst);
+        c.iv(mSwCaller);
+        c.u1(0xb0);
+        hlp.addMethod(0x0009, "whoCalledMe", "()Ljava/lang/Class;", 2, 0, c);
+      }
+      if (!hlp.loadInto(rt))
+        return fprintf(stderr, "FAIL Core5LangHelper load\n"), 1;
+    }
+
+    ClassWriter cw("Core5ConcLangCryptoTest", "java/lang/Object");
+    uint16_t cSelf = cw.thisCls, cFib = cw.addClass("Core5FibTask"), cPeer = cw.addClass("Core5ConcPeer");
+    uint16_t cHlp = cw.addClass("Core5LangHelper"), cTh = cw.addClass("java/lang/Thread");
+    uint16_t cPh = cw.addClass("java/util/concurrent/Phaser"), cEx = cw.addClass("java/util/concurrent/Exchanger");
+    uint16_t cSq = cw.addClass("java/util/concurrent/SynchronousQueue"), cPbq = cw.addClass("java/util/concurrent/PriorityBlockingQueue");
+    uint16_t cInt = cw.addClass("java/lang/Integer"), cObj = cw.addClass("java/lang/Object");
+    uint16_t cPbe = cw.addClass("javax/crypto/spec/PBEKeySpec");
+    uint16_t cX509 = cw.addClass("java/security/spec/X509EncodedKeySpec"), cPkcs8 = cw.addClass("java/security/spec/PKCS8EncodedKeySpec");
+    uint16_t mFjpCom = cw.m("java/util/concurrent/ForkJoinPool.commonPool:()Ljava/util/concurrent/ForkJoinPool;");
+    uint16_t mFjpInv = cw.m("java/util/concurrent/ForkJoinPool.invoke:(Ljava/util/concurrent/ForkJoinTask;)Ljava/lang/Object;");
+    uint16_t mFibInit = cw.m("Core5FibTask.<init>:(I)V");
+    uint16_t mIntBox = cw.m("java/lang/Integer.valueOf:(I)Ljava/lang/Integer;"), mIntVal = cw.m("java/lang/Integer.intValue:()I");
+    uint16_t mPhInit = cw.m("java/util/concurrent/Phaser.<init>:(I)V");
+    uint16_t mPhReg = cw.m("java/util/concurrent/Phaser.register:()I");
+    uint16_t mPhArr = cw.m("java/util/concurrent/Phaser.arriveAndAwaitAdvance:()I");
+    uint16_t mPhGet = cw.m("java/util/concurrent/Phaser.getPhase:()I");
+    uint16_t mExInit = cw.m("java/util/concurrent/Exchanger.<init>:()V");
+    uint16_t mExEx = cw.m("java/util/concurrent/Exchanger.exchange:(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mSqInit = cw.m("java/util/concurrent/SynchronousQueue.<init>:()V");
+    uint16_t mSqTake = cw.m("java/util/concurrent/SynchronousQueue.take:()Ljava/lang/Object;");
+    uint16_t mPbqInit = cw.m("java/util/concurrent/PriorityBlockingQueue.<init>:()V");
+    uint16_t mPbqPut = cw.m("java/util/concurrent/PriorityBlockingQueue.put:(Ljava/lang/Object;)V");
+    uint16_t mPbqTake = cw.m("java/util/concurrent/PriorityBlockingQueue.take:()Ljava/lang/Object;");
+    uint16_t mTlrCur = cw.m("java/util/concurrent/ThreadLocalRandom.current:()Ljava/util/concurrent/ThreadLocalRandom;");
+    uint16_t mTlrInt = cw.m("java/util/concurrent/ThreadLocalRandom.nextInt:(II)I");
+    uint16_t mTlrLong = cw.m("java/util/concurrent/ThreadLocalRandom.nextLong:(J)J");
+    uint16_t mTlrDbl = cw.m("java/util/concurrent/ThreadLocalRandom.nextDouble:()D");
+    uint16_t mPeerInit = cw.m("Core5ConcPeer.<init>:(Ljava/util/concurrent/Phaser;Ljava/util/concurrent/Exchanger;Ljava/util/concurrent/SynchronousQueue;)V");
+    uint16_t fPeerGot = cw.f("Core5ConcPeer.got:Ljava/lang/String;");
+    uint16_t mThInit = cw.m("java/lang/Thread.<init>:(Ljava/lang/Runnable;)V");
+    uint16_t mThStart = cw.m("java/lang/Thread.start:()V"), mThJoin = cw.m("java/lang/Thread.join:()V");
+    uint16_t mStrEq = cw.m("java/lang/String.equals:(Ljava/lang/Object;)Z"), mStrBytes = cw.m("java/lang/String.getBytes:()[B");
+    uint16_t mStrChars = cw.m("java/lang/String.toCharArray:()[C");
+    uint16_t mStrInd = cw.m("java/lang/String.indent:(I)Ljava/lang/String;");
+    uint16_t mStrStripInd = cw.m("java/lang/String.stripIndent:()Ljava/lang/String;");
+    uint16_t mStrEsc = cw.m("java/lang/String.translateEscapes:()Ljava/lang/String;");
+    uint16_t mStrFmted = cw.m("java/lang/String.formatted:([Ljava/lang/Object;)Ljava/lang/String;");
+    uint16_t mStrXform = cw.m("java/lang/String.transform:(Ljava/util/function/Function;)Ljava/lang/Object;");
+    uint16_t mStrSwd = cw.m("java/lang/String.splitWithDelimiters:(Ljava/lang/String;I)[Ljava/lang/String;");
+    uint16_t mStrChStr = cw.m("java/lang/String.chars:()Ljava/util/stream/IntStream;");
+    uint16_t mStrCpStr = cw.m("java/lang/String.codePoints:()Ljava/util/stream/IntStream;");
+    uint16_t mIsSum = cw.im("java/util/stream/IntStream.sum:()I"), mIsCnt = cw.im("java/util/stream/IntStream.count:()J");
+    uint16_t mHlpInit = cw.m("Core5LangHelper.<init>:(Ljava/lang/ScopedValue;)V");
+    uint16_t fHlpSeen = cw.f("Core5LangHelper.seen:Ljava/lang/String;");
+    uint16_t mWhoCalled = cw.m("Core5LangHelper.whoCalledMe:()Ljava/lang/Class;");
+    uint16_t mPhCur = cw.m("java/lang/ProcessHandle.current:()Ljava/lang/ProcessHandle;");
+    uint16_t mPhPid = cw.m("java/lang/ProcessHandle.pid:()J"), mPhAlive = cw.m("java/lang/ProcessHandle.isAlive:()Z");
+    uint16_t mPhInfo = cw.m("java/lang/ProcessHandle.info:()Ljava/lang/ProcessHandle$Info;");
+    uint16_t mInfoCmd = cw.m("java/lang/ProcessHandle$Info.command:()Ljava/util/Optional;");
+    uint16_t mOptPres = cw.m("java/util/Optional.isPresent:()Z");
+    uint16_t mSvNew = cw.m("java/lang/ScopedValue.newInstance:()Ljava/lang/ScopedValue;");
+    uint16_t mSvIsB = cw.m("java/lang/ScopedValue.isBound:()Z");
+    uint16_t mSvOr = cw.m("java/lang/ScopedValue.orElse:(Ljava/lang/Object;)Ljava/lang/Object;");
+    uint16_t mSvWhere = cw.m("java/lang/ScopedValue.where:(Ljava/lang/ScopedValue;Ljava/lang/Object;)Ljava/lang/ScopedValue$Carrier;");
+    uint16_t mSvCall = cw.m("java/lang/ScopedValue$Carrier.call:(Ljava/util/concurrent/Callable;)Ljava/lang/Object;");
+    uint16_t mSvRun = cw.m("java/lang/ScopedValue$Carrier.run:(Ljava/lang/Runnable;)V");
+    uint16_t mSkfInst = cw.m("javax/crypto/SecretKeyFactory.getInstance:(Ljava/lang/String;)Ljavax/crypto/SecretKeyFactory;");
+    uint16_t mSkfGen = cw.m("javax/crypto/SecretKeyFactory.generateSecret:(Ljava/security/spec/KeySpec;)Ljavax/crypto/SecretKey;");
+    uint16_t mSkEnc = cw.im("javax/crypto/SecretKey.getEncoded:()[B");
+    uint16_t mPbeInit = cw.m("javax/crypto/spec/PBEKeySpec.<init>:([C[BII)V");
+    uint16_t mHfOf = cw.m("java/util/HexFormat.of:()Ljava/util/HexFormat;");
+    uint16_t mHfFmt = cw.m("java/util/HexFormat.formatHex:([B)Ljava/lang/String;");
+    uint16_t mKpgGet = cw.m("java/security/KeyPairGenerator.getInstance:(Ljava/lang/String;)Ljava/security/KeyPairGenerator;");
+    uint16_t mKpgGen = cw.m("java/security/KeyPairGenerator.generateKeyPair:()Ljava/security/KeyPair;");
+    uint16_t mKpPub = cw.m("java/security/KeyPair.getPublic:()Ljava/security/PublicKey;");
+    uint16_t mKpPriv = cw.m("java/security/KeyPair.getPrivate:()Ljava/security/PrivateKey;");
+    uint16_t mPubEnc = cw.im("java/security/PublicKey.getEncoded:()[B");
+    uint16_t mPrivEnc = cw.im("java/security/PrivateKey.getEncoded:()[B");
+    uint16_t mKfGet = cw.m("java/security/KeyFactory.getInstance:(Ljava/lang/String;)Ljava/security/KeyFactory;");
+    uint16_t mKfPub = cw.m("java/security/KeyFactory.generatePublic:(Ljava/security/spec/KeySpec;)Ljava/security/PublicKey;");
+    uint16_t mKfPriv = cw.m("java/security/KeyFactory.generatePrivate:(Ljava/security/spec/KeySpec;)Ljava/security/PrivateKey;");
+    uint16_t mX509Init = cw.m("java/security/spec/X509EncodedKeySpec.<init>:([B)V");
+    uint16_t mPkcs8Init = cw.m("java/security/spec/PKCS8EncodedKeySpec.<init>:([B)V");
+    uint16_t mSigGet = cw.m("java/security/Signature.getInstance:(Ljava/lang/String;)Ljava/security/Signature;");
+    uint16_t mSigInitS = cw.m("java/security/Signature.initSign:(Ljava/security/PrivateKey;)V");
+    uint16_t mSigInitV = cw.m("java/security/Signature.initVerify:(Ljava/security/PublicKey;)V");
+    uint16_t mSigUpd = cw.m("java/security/Signature.update:([B)V");
+    uint16_t mSigSign = cw.m("java/security/Signature.sign:()[B"), mSigVer = cw.m("java/security/Signature.verify:([B)Z");
+    uint16_t mMdEq = cw.m("java/security/MessageDigest.isEqual:([B[B)Z");
+
+    uint16_t sAlpha = cw.addString("alpha"), sBeta = cw.addString("beta"), sHandoff = cw.addString("handoff");
+    uint16_t sIndIn = cw.addString("a\nb"), sIndOut = cw.addString("  a\n  b\n");
+    uint16_t sSiIn = cw.addString("    x\n      y\n    z"), sSiOut = cw.addString("x\n  y\nz");
+    uint16_t sEscIn = cw.addString("a\\tb\\nc\\s\\101"), sEscOut = cw.addString("a\tb\nc A");
+    uint16_t sFmtedIn = cw.addString("n=%d"), sFmtedOut = cw.addString("n=7");
+    uint16_t sHi = cw.addString("hi"), sHI = cw.addString("HI");
+    uint16_t sSwdIn = cw.addString("a,b;c"), sSwdRx = cw.addString("[,;]"), sSemi = cw.addString(";");
+    uint16_t sUtf = cw.addString("A\xc3\xa9");  // "Aé" -> 2 codePoints
+    uint16_t sDef = cw.addString("def"), sV1 = cw.addString("v1"), sV2 = cw.addString("v2");
+    uint16_t sPbkdf256 = cw.addString("PBKDF2WithHmacSHA256"), sPbkdf512 = cw.addString("PBKDF2WithHmacSHA512");
+    uint16_t sPass = cw.addString("password"), sSalt = cw.addString("salt");
+    uint16_t sRfcVec = cw.addString("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+    uint16_t sEd = cw.addString("Ed25519"), sMsg = cw.addString("kf-msg");
+
+    // testConcurrent() -> bits 1|2|4|8 = 15
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});
+      // bit 1: ForkJoinPool.commonPool().invoke(new Core5FibTask(10)) == 55
+      c.is(mFjpCom);
+      c.op2(0xbb, cFib);
+      c.put({0x59, 0x10, 10});
+      c.isp(mFibInit);
+      c.iv(mFjpInv);
+      c.op2(0xc0, cInt);
+      c.iv(mIntVal);
+      c.put({0x10, 55});
+      c.condBit(0, 0xa0, 1);
+
+      // bit 2: Phaser + Exchanger + SynchronousQueue across 2 threads
+      c.op2(0xbb, cPh);
+      c.put({0x59, 0x04});
+      c.isp(mPhInit);
+      c.put({0x4c, 0x2b});
+      c.iv(mPhReg);
+      c.u1(0x57);  // 2 parties
+      c.newObj(cEx, mExInit);
+      c.u1(0x4d);
+      c.newObj(cSq, mSqInit);
+      c.u1(0x4e);
+      c.op2(0xbb, cPeer);
+      c.put({0x59, 0x2b, 0x2c, 0x2d});
+      c.isp(mPeerInit);
+      c.put({0x3a, 4});
+      c.op2(0xbb, cTh);
+      c.put({0x59, 0x19, 4});
+      c.isp(mThInit);
+      c.put({0x3a, 5, 0x19, 5});
+      c.iv(mThStart);
+      c.u1(0x2b);
+      c.iv(mPhArr);  // phase 1
+      c.u1(0x2c);
+      c.ldc(sAlpha);
+      c.iv(mExEx);
+      c.ldc(sBeta);
+      c.iv(mStrEq);  // +1
+      c.put({0x60, 0x2d});
+      c.iv(mSqTake);
+      c.ldc(sHandoff);
+      c.iv(mStrEq);  // +1
+      c.put({0x60, 0x19, 5});
+      c.iv(mThJoin);
+      c.put({0x19, 4});
+      c.gf(fPeerGot);
+      c.ldc(sAlpha);
+      c.iv(mStrEq);  // +1
+      c.put({0x60, 0x2b});
+      c.iv(mPhGet);         // +1 (phase still 1; peer deregistered)
+      c.put({0x60, 0x08});  // 1+1+1+1+1 = 5
+      c.condBit(0, 0xa0, 2);
+
+      // bit 4: PriorityBlockingQueue ordering (30, 10, 20 -> 10, 20, 30)
+      c.newObj(cPbq, mPbqInit);
+      c.put({0x4c, 0x2b, 0x10, 30});
+      c.is(mIntBox);
+      c.iv(mPbqPut);
+      c.put({0x2b, 0x10, 10});
+      c.is(mIntBox);
+      c.iv(mPbqPut);
+      c.put({0x2b, 0x10, 20});
+      c.is(mIntBox);
+      c.iv(mPbqPut);
+      c.u1(0x2b);
+      c.iv(mPbqTake);
+      c.op2(0xc0, cInt);
+      c.iv(mIntVal);  // 10
+      c.put({0x10, 100, 0x68, 0x2b});
+      c.iv(mPbqTake);
+      c.op2(0xc0, cInt);
+      c.iv(mIntVal);  // 20
+      c.put({0x60, 0x2b});
+      c.iv(mPbqTake);
+      c.op2(0xc0, cInt);
+      c.iv(mIntVal);  // 30 -> 1000 + 20 + 30 = 1050
+      c.put({0x60, 0x11, 4, 26});
+      c.condBit(0, 0xa0, 4);
+
+      // bit 8: ThreadLocalRandom bounds
+      c.is(mTlrCur);
+      c.put({0x4c, 0x2b, 0x10, 10, 0x10, 20});
+      c.iv(mTlrInt);
+      c.put({0x59, 0x10, 10});
+      size_t ok1 = c.br(0xa1);
+      c.put({0x10, 20});
+      size_t ok2 = c.br(0xa2);
+      c.u1(0x2b);
+      c.put({0x10, 100, 0x85});
+      c.iv(mTlrLong);
+      c.put({0x09, 0x94});
+      size_t ok3 = c.br(0x9b);
+      c.u1(0x2b);
+      c.iv(mTlrDbl);
+      c.put({0x0e, 0x97});
+      size_t ok4 = c.br(0x9b);
+      c.put({0x1a, 0x10, 8, 0x80, 0x3b});
+      size_t doneTlr = c.br(0xa7);
+      c.patchBrHere(ok1);
+      c.u1(0x57);
+      c.patchBrHere(ok2);
+      c.patchBrHere(ok3);
+      c.patchBrHere(ok4);
+      c.patchBrHere(doneTlr);
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testConcurrent", "()I", 8, 6, c);
+    }
+
+    // testStringLangCrypto() -> bits 1|2|4|8|16|32 = 63
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});
+      // bit 1: String Java 11-21 (indent, stripIndent, translateEscapes, formatted, transform, splitWithDelimiters, chars, codePoints)
+      c.ldc(sIndIn);
+      c.u1(0x05);
+      c.iv(mStrInd);
+      c.ldc(sIndOut);
+      c.iv(mStrEq);  // 1
+      c.ldc(sSiIn);
+      c.iv(mStrStripInd);
+      c.ldc(sSiOut);
+      c.iv(mStrEq);
+      c.u1(0x60);  // 2
+      c.ldc(sEscIn);
+      c.iv(mStrEsc);
+      c.ldc(sEscOut);
+      c.iv(mStrEq);
+      c.u1(0x60);  // 3
+      c.ldc(sFmtedIn);
+      c.u1(0x04);
+      c.op2(0xbd, cObj);
+      c.put({0x59, 0x03, 0x10, 7});
+      c.is(mIntBox);
+      c.u1(0x53);
+      c.iv(mStrFmted);
+      c.ldc(sFmtedOut);
+      c.iv(mStrEq);
+      c.u1(0x60);  // 4
+      c.ldc(sHi);
+      c.op2(0xbb, cHlp);
+      c.put({0x59, 0x01});
+      c.isp(mHlpInit);
+      c.iv(mStrXform);
+      c.ldc(sHI);
+      c.iv(mStrEq);
+      c.u1(0x60);  // 5
+      c.ldc(sSwdIn);
+      c.ldc(sSwdRx);
+      c.u1(0x03);
+      c.iv(mStrSwd);
+      c.put({0x4c, 0x2b, 0xbe, 0x60, 0x2b, 0x06, 0x32});  // +5 (len), arr[3] == ";"
+      c.ldc(sSemi);
+      c.iv(mStrEq);
+      c.u1(0x60);  // 11
+      c.ldc(sHi);
+      c.iv(mStrChStr);
+      c.op2(0xb9, mIsSum);
+      c.put({1, 0, 0x60});  // +'h'+'i' (104+105=209)
+      c.ldc(sUtf);
+      c.iv(mStrCpStr);
+      c.op2(0xb9, mIsCnt);
+      c.put({1, 0, 0x88, 0x60});  // +2 -> 11 + 209 + 2 = 222
+      c.put({0x11, 0, 222});
+      c.condBit(0, 0xa0, 1);
+
+      // bit 2: ProcessHandle (current, pid > 0, isAlive, info.command.isPresent)
+      c.is(mPhCur);
+      c.put({0x4c, 0x2b});
+      c.iv(mPhPid);
+      c.put({0x09, 0x94});
+      size_t pidBad = c.br(0x9e);
+      c.u1(0x04);
+      size_t pidDone = c.br(0xa7);
+      c.patchBrHere(pidBad);
+      c.u1(0x03);
+      c.patchBrHere(pidDone);
+      c.u1(0x2b);
+      c.iv(mPhAlive);
+      c.put({0x60, 0x2b});
+      c.iv(mPhInfo);
+      c.iv(mInfoCmd);
+      c.iv(mOptPres);
+      c.put({0x60, 0x06});  // 3
+      c.condBit(0, 0xa0, 2);
+
+      // bit 4: StackWalker.getCallerClass() from Core5LangHelper.whoCalledMe() == Core5ConcLangCryptoTest.class
+      c.is(mWhoCalled);
+      c.ldc(cSelf);
+      c.condBit(0, 0xa6, 4);
+
+      // bit 8: ScopedValue (unbound -> orElse, where.call -> v1, where.run -> v2, unbound after)
+      c.is(mSvNew);
+      c.put({0x4c, 0x2b});  // loc1 = sv
+      c.ldc(sDef);
+      c.iv(mSvOr);
+      c.ldc(sDef);
+      c.iv(mStrEq);  // 1
+      c.u1(0x2b);
+      c.iv(mSvIsB);  // 0
+      c.u1(0x64);    // 1 - 0 = 1
+      c.op2(0xbb, cHlp);
+      c.put({0x59, 0x2b});
+      c.isp(mHlpInit);
+      c.put({0x4d, 0x2b});  // loc2 = hlp
+      c.ldc(sV1);
+      c.is(mSvWhere);
+      c.u1(0x2c);
+      c.iv(mSvCall);
+      c.ldc(sV1);
+      c.iv(mStrEq);  // +1 = 2
+      c.put({0x60, 0x2b});
+      c.ldc(sV2);
+      c.is(mSvWhere);
+      c.u1(0x2c);
+      c.iv(mSvRun);
+      c.u1(0x2c);
+      c.gf(fHlpSeen);
+      c.ldc(sV2);
+      c.iv(mStrEq);  // +1 = 3
+      c.put({0x60, 0x2b});
+      c.iv(mSvIsB);         // 0 after scope exit
+      c.put({0x64, 0x06});  // 3 - 0 == 3
+      c.condBit(0, 0xa0, 8);
+
+      // bit 16: SecretKeyFactory PBKDF2WithHmacSHA256 (exact RFC test vector!) + PBKDF2WithHmacSHA512 + MessageDigest.isEqual
+      c.ldc(sPbkdf256);
+      c.is(mSkfInst);
+      c.op2(0xbb, cPbe);
+      c.u1(0x59);
+      c.ldc(sPass);
+      c.iv(mStrChars);
+      c.ldc(sSalt);
+      c.iv(mStrBytes);
+      c.put({0x04, 0x11, 1, 0});  // iter=1, keyLen=256 bits
+      c.isp(mPbeInit);
+      c.iv(mSkfGen);
+      c.op2(0xb9, mSkEnc);
+      c.put({1, 0, 0x4c});  // loc1 = dk256
+      c.is(mHfOf);
+      c.u1(0x2b);
+      c.iv(mHfFmt);
+      c.ldc(sRfcVec);
+      c.iv(mStrEq);  // 1
+      // PBKDF2WithHmacSHA512 -> 64 bytes
+      c.ldc(sPbkdf512);
+      c.is(mSkfInst);
+      c.op2(0xbb, cPbe);
+      c.u1(0x59);
+      c.ldc(sPass);
+      c.iv(mStrChars);
+      c.ldc(sSalt);
+      c.iv(mStrBytes);
+      c.put({0x04, 0x11, 2, 0});  // 512 bits = 64 bytes
+      c.isp(mPbeInit);
+      c.iv(mSkfGen);
+      c.op2(0xb9, mSkEnc);
+      c.put({1, 0, 0x4d, 0x2c, 0xbe, 0x60});  // +64 = 65
+      // MessageDigest.isEqual(dk256, dk256) == 1 && !isEqual(dk256, dk512)
+      c.put({0x2b, 0x2b});
+      c.is(mMdEq);
+      c.put({0x60, 0x2b, 0x2c});
+      c.is(mMdEq);
+      c.put({0x64, 0x10, 66});  // 65 + 1 - 0 == 66
+      c.condBit(0, 0xa0, 16);
+
+      // bit 32: KeyFactory + X509EncodedKeySpec + PKCS8EncodedKeySpec round-trip with Ed25519 Signature
+      c.ldc(sEd);
+      c.is(mKpgGet);
+      c.iv(mKpgGen);
+      c.u1(0x4c);  // loc1 = kp
+      c.ldc(sEd);
+      c.is(mKfGet);
+      c.put({0x4d, 0x2c});  // loc2 = kf
+      c.op2(0xbb, cX509);
+      c.put({0x59, 0x2b});
+      c.iv(mKpPub);
+      c.op2(0xb9, mPubEnc);
+      c.put({1, 0});
+      c.isp(mX509Init);
+      c.iv(mKfPub);
+      c.put({0x4e, 0x2c});  // loc3 = pub2
+      c.op2(0xbb, cPkcs8);
+      c.put({0x59, 0x2b});
+      c.iv(mKpPriv);
+      c.op2(0xb9, mPrivEnc);
+      c.put({1, 0});
+      c.isp(mPkcs8Init);
+      c.iv(mKfPriv);
+      c.put({0x3a, 4});  // loc4 = priv2
+      c.ldc(sEd);
+      c.is(mSigGet);
+      c.put({0x3a, 5, 0x19, 5, 0x19, 4});
+      c.iv(mSigInitS);
+      c.put({0x19, 5});
+      c.ldc(sMsg);
+      c.iv(mStrBytes);
+      c.iv(mSigUpd);
+      c.put({0x19, 5});
+      c.iv(mSigSign);
+      c.put({0x3a, 6, 0x19, 5, 0x2d});
+      c.iv(mSigInitV);
+      c.put({0x19, 5});
+      c.ldc(sMsg);
+      c.iv(mStrBytes);
+      c.iv(mSigUpd);
+      c.put({0x19, 5, 0x19, 6});
+      c.iv(mSigVer);
+      c.condBit(0, 0x99, 32);
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testStringLangCrypto", "()I", 10, 7, c);
+    }
+    if (!cw.loadInto(rt))
+      return fprintf(stderr, "FAIL Core5ConcLangCryptoTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return 1;
+    JClass* tc = rt.findClass("Core5ConcLangCryptoTest");
+    if (!runInterpAndJit(rt, tc, "testConcurrent", "()I", 15))
+      return 1;
+    if (!runInterpAndJit(rt, tc, "testStringLangCrypto", "()I", 63))
+      return 1;
+    gThreadStates.clear();
+    gHeap.freeAll();
+  }
+
+  return 0;
+}
+
 __attribute__((noinline, cold)) static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
   JvmRuntime rt;
   initRuntimeStreams(rt);
@@ -10209,6 +11870,9 @@ __attribute__((noinline, cold)) static int runSelfTest(bool bench, bool verifyIr
     if (runJvmCore4Tests(verifyIr, dumpIr) != 0)
       return 1;
     printf("CORE 4 TESTS PASSED (TreeMap/NavigableMap, PriorityQueue, ArrayDeque/LinkedList/Stack/WeakHashMap GC, List/Set/Map.copyOf + Sequenced*, Optional*/StringJoiner/Objects, Math.*Exact/Integer/Long/Character, java.time Zoned/Offset/Clock/ChronoUnit, Function/Predicate combinators, COWList/CLQ/RWLock/CyclicBarrier/LongAdder/Atomic*Array/ScheduledExec, Buffered/Sequence/LineNumber IO, Files.walk/mismatch, OpenSSL Cipher AES-GCM/CBC/ChaCha20 + Ed25519/RSA Signature, Runtime.addShutdownHook, Class reflection)\n");
+    if (runJvmCore5Tests(verifyIr, dumpIr) != 0)
+      return 1;
+    printf("CORE 5 TESTS PASSED (OpenSSL TLS/HTTPS SSLContext/SSLSocket/SSLServerSocket/HttpsURLConnection/HttpClient, UDP DatagramSocket/DatagramPacket/DatagramChannel, NetworkInterface, FileChannel lock/transferTo/transferFrom/MappedByteBuffer, full Formatter/String.format, Spliterator/Timer/Locale/Currency/Collator/BreakIterator/HexFormat, ForkJoinPool+RecursiveTask/Phaser/Exchanger/SynchronousQueue/PriorityBlockingQueue/ThreadLocalRandom, String Java 11-21, ProcessHandle/StackWalker/ScopedValue, PBKDF2 SecretKeyFactory/KeyFactory/MessageDigest.isEqual)\n");
   }
   return 0;
 }
