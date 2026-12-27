@@ -1188,8 +1188,12 @@ struct LuaThread {
   u64 deadErr = TAG_NIL;
   u32 nonYieldableDepth = 0;
   HookState hook;
+  lua_State* cState = nullptr;
+  bool capiYielded = false;
+  int capiErrStatus = 0;
   u32 flags = 0;  // bit 0: marked, bit 1: alive
   LuaThread* nextAll = nullptr;
+  ~LuaThread();
 };
 
 struct LuaFile {
@@ -1328,9 +1332,19 @@ struct CCallFrame {
 
 struct lua_State {
   VM* vm = nullptr;
+  LuaThread* thread = nullptr;
   std::vector<u64> stack;
   std::vector<CCallFrame> frames;
+  std::vector<std::pair<size_t, LuaBuffer*>> activeBufs;
+  int pendingYield = -1;
   size_t base() const { return frames.empty() ? 0 : frames.back().base; }
+};
+
+inline LuaThread::~LuaThread() { delete cState; }
+
+struct luaL_Buffer {
+  lua_State* L;
+  LuaBuffer* b;
 };
 
 // Standard Lua 5.1/5.4 C API constants
@@ -1354,6 +1368,9 @@ static constexpr int LUA_ERRRUN = 2;
 static constexpr int LUA_ERRSYNTAX = 3;
 static constexpr int LUA_ERRMEM = 4;
 static constexpr int LUA_ERRERR = 5;
+static constexpr int LUA_ERRFILE = 6;
+static constexpr int LUA_NOREF = -2;
+static constexpr int LUA_REFNIL = -1;
 static inline int lua_upvalueindex(int i) { return LUA_GLOBALSINDEX - i; }
 
 // Standard-layout CData header accessed directly by JIT machine code for typed array fast paths.
@@ -1412,6 +1429,8 @@ struct ErrFrame {
   size_t savedInterpStackSize = 0;
   size_t savedCStackSize = 0;
   size_t savedCFramesSize = 0;
+  size_t savedCBufsSize = 0;
+  lua_State* savedCState = nullptr;
   u64 errHandler = TAG_NIL;
   bool isResumeFrame = false;
   bool caughtByThreadPcall = false;
@@ -1462,6 +1481,7 @@ struct VM {
   size_t gcThreshold = 131072;
   u32 gcInhibit = 0;
   bool gcStopped = false;
+  bool gcGenerational = false;
   u32 gcPause = 200;
   u32 gcStepMul = 200;
   size_t gcStepWork = 0;
@@ -1956,6 +1976,15 @@ struct VM {
     }
     for (Upval* uv = th->openUpvals; uv; uv = uv->nextOpen)
       markUpval(uv);
+    if (th->cState) {
+      for (u64 sv : th->cState->stack)
+        markVal(sv);
+      for (const CCallFrame& cf : th->cState->frames)
+        if (cf.cl)
+          markCClosure(cf.cl);
+      for (const auto& ab : th->cState->activeBufs)
+        markBuffer(ab.second);
+    }
   }
   void markVal(u64 v) {
     if (v < TAG_TBL)
@@ -2222,6 +2251,8 @@ struct VM {
       for (const CCallFrame& cf : cState->frames)
         if (cf.cl)
           markCClosure(cf.cl);
+      for (const auto& ab : cState->activeBufs)
+        markBuffer(ab.second);
     }
     markVal(hook.fn);
     for (const CType& ct : ctypes)
@@ -2938,8 +2969,11 @@ struct VM {
     ef.savedThNonYield = ef.savedThread ? ef.savedThread->nonYieldableDepth : 0;
     ef.savedThreadStackSize = threadStack.size();
     ef.savedInterpStackSize = interpStack.size();
-    ef.savedCStackSize = cState ? cState->stack.size() : 0;
-    ef.savedCFramesSize = cState ? cState->frames.size() : 0;
+    lua_State* activeCS = (ef.savedThread && ef.savedThread->cState) ? ef.savedThread->cState : cState.get();
+    ef.savedCState = activeCS;
+    ef.savedCStackSize = activeCS ? activeCS->stack.size() : 0;
+    ef.savedCFramesSize = activeCS ? activeCS->frames.size() : 0;
+    ef.savedCBufsSize = activeCS ? activeCS->activeBufs.size() : 0;
     errTop = &ef;
   }
   u64 callErrHandlerProtected(u64 handler, u64 val) {
@@ -3038,9 +3072,11 @@ struct VM {
           gcInhibit = ef->savedGcInhibit;
           callDepth = ef->savedCallDepth;
           interpStack.resize(ef->savedInterpStackSize);
-          if (cState) {
-            cState->stack.resize(ef->savedCStackSize);
-            cState->frames.resize(ef->savedCFramesSize);
+          if (ef->savedCState) {
+            ef->savedCState->stack.resize(ef->savedCStackSize);
+            ef->savedCState->frames.resize(ef->savedCFramesSize);
+            ef->savedCState->activeBufs.resize(ef->savedCBufsSize);
+            ef->savedCState->pendingYield = -1;
           }
           setRet2(VAL_FALSE, errVal);
           ef->caughtByThreadPcall = true;
@@ -3080,9 +3116,11 @@ struct VM {
       gcInhibit = ef->savedGcInhibit;
       callDepth = ef->savedCallDepth;
       interpStack.resize(ef->savedInterpStackSize);
-      if (cState) {
-        cState->stack.resize(ef->savedCStackSize);
-        cState->frames.resize(ef->savedCFramesSize);
+      if (ef->savedCState) {
+        ef->savedCState->stack.resize(ef->savedCStackSize);
+        ef->savedCState->frames.resize(ef->savedCFramesSize);
+        ef->savedCState->activeBufs.resize(ef->savedCBufsSize);
+        ef->savedCState->pendingYield = -1;
       }
       std::longjmp(ef->env, 1);
     }
@@ -4130,6 +4168,8 @@ struct VM {
   }
 
   u64 doBitBin(u8 op, u64 a, u64 b) {
+    if (isCData(a) || isCData(b))
+      return cdataBitBin(op, a, b);
     double dx = 0, dy = 0;
     bool okx = toNumberVal(a, dx), oky = toNumberVal(b, dy);
     if (okx && oky) {
@@ -4154,6 +4194,8 @@ struct VM {
   }
 
   u64 doBitNot(u64 a) {
+    if (isCData(a))
+      return cdataBitNot(a);
     double dx = 0;
     if (toNumberVal(a, dx)) {
       i64 ia = 0;
@@ -4378,9 +4420,9 @@ struct VM {
   u64 ffiNew(u32 ctid, const u64* args, u64 nargs);
   u64 ffiCast(u32 ctid, u64 val);
   u64 ffiReadAt(u32 ctid, void* addr, LuaCData* anchor);
-  void ffiWriteAt(u32 ctid, void* addr, u64 val);
+  void ffiWriteAt(u32 ctid, void* addr, u64 val, u32 vlaMaxElem = 0);
   u64 ffiReadField(const CField& f, void* structBase, LuaCData* anchor);
-  void ffiWriteField(const CField& f, void* structBase, u64 val);
+  void ffiWriteField(const CField& f, void* structBase, u64 val, u32 vlaMaxElem = 0);
   LuaCData* ffiCreateCallback(u32 ptrTypeId, u64 luaFn);
   void* ffiToRawPtr(u64 v, const char* fnName, bool allowStr = false, size_t* outStrLen = nullptr);
   u64 callCClosure(LuaCClosure* ccl, const u64* args, u64 nargs);
@@ -4390,6 +4432,8 @@ struct VM {
   u64 cdataCall(LuaCData* cd, u64* args, u64 nargs, u16 nwant);
   u64 cdataArith(u8 op, u64 a, u64 b);
   u64 cdataNeg(u64 a);
+  [[gnu::noinline, gnu::cold]] u64 cdataBitBin(u8 op, u64 a, u64 b);
+  [[gnu::noinline, gnu::cold]] u64 cdataBitNot(u64 a);
   bool cdataEq(u64 a, u64 b);
   bool cdataLt(u64 a, u64 b);
   bool cdataLe(u64 a, u64 b);
@@ -4459,6 +4503,7 @@ static bool matchClass(unsigned char c, char cl) {
   case 'a': res = std::isalpha(c) != 0; break;
   case 'c': res = std::iscntrl(c) != 0; break;
   case 'd': res = std::isdigit(c) != 0; break;
+  case 'g': res = std::isgraph(c) != 0; break;
   case 'l': res = std::islower(c) != 0; break;
   case 'p': res = std::ispunct(c) != 0; break;
   case 's': res = std::isspace(c) != 0; break;
@@ -5192,6 +5237,20 @@ u32 VM::ffiMakeArrayType(u32 elemType, u32 nelem, bool isVla) {
 
 namespace LuaFfi {
 static inline u32 alignUp(u32 off, u32 al) { return al <= 1 ? off : (off + al - 1) & ~(al - 1); }
+
+static bool vlsTailInfo(const VM& vm, const CType& ct, u32& outOff, u32& outElemSz) {
+  if (ct.kind != CT_STRUCT || ct.fields.empty())
+    return false;
+  const CField& lf = ct.fields.back();
+  if (lf.ctypeId >= vm.ctypes.size())
+    return false;
+  const CType& lft = vm.ctypes[lf.ctypeId];
+  if (lft.kind != CT_ARRAY || !lft.isVla || lft.elemType >= vm.ctypes.size())
+    return false;
+  outOff = lf.offset;
+  outElemSz = vm.ctypes[lft.elemType].size;
+  return true;
+}
 
 struct CTok {
   enum Kind : u8 { EOF_,
@@ -6533,9 +6592,9 @@ u64 VM::ffiReadField(const CField& f, void* structBase, LuaCData* anchor) {
   return isSigned ? valNum((double)(i64)bits) : valNum((double)bits);
 }
 
-void VM::ffiWriteField(const CField& f, void* structBase, u64 val) {
+void VM::ffiWriteField(const CField& f, void* structBase, u64 val, u32 vlaMaxElem) {
   if (f.bitWidth == 0) {
-    ffiWriteAt(f.ctypeId, (u8*)structBase + f.offset, val);
+    ffiWriteAt(f.ctypeId, (u8*)structBase + f.offset, val, vlaMaxElem);
     return;
   }
   const CType& ct = ctypes[f.ctypeId];
@@ -6650,7 +6709,7 @@ LuaCData* VM::ffiCreateCallback(u32 ptrTypeId, u64 luaFn) {
   return cd;
 }
 
-void VM::ffiWriteAt(u32 ctid, void* addr, u64 val) {
+void VM::ffiWriteAt(u32 ctid, void* addr, u64 val, u32 vlaMaxElem) {
   const CType& ct = ctypes[ctid];
   if (ct.kind == CT_STRUCT || ct.kind == CT_UNION) {
     if (isCData(val) && asCData(val)->kind == CD_VALUE && asCData(val)->ctypeId == ctid) {
@@ -6664,8 +6723,10 @@ void VM::ffiWriteAt(u32 ctid, void* addr, u64 val) {
         u64 fv = rawGetStr(t, makeStr(f.name));
         if (isNil(fv))
           fv = rawGet(t, valNum((double)(i + 1)));
-        if (!isNil(fv))
-          ffiWriteField(f, addr, fv);
+        if (!isNil(fv)) {
+          u32 famCap = (i + 1 == ct.fields.size()) ? vlaMaxElem : 0;
+          ffiWriteField(f, addr, fv, famCap);
+        }
       }
       return;
     }
@@ -6673,18 +6734,20 @@ void VM::ffiWriteAt(u32 ctid, void* addr, u64 val) {
   }
   if (ct.kind == CT_ARRAY) {
     u32 esz = ctypes[ct.elemType].size;
+    u32 maxElems = ct.isVla ? vlaMaxElem : ct.nelem;
+    u32 maxBytes = ct.isVla ? (maxElems * esz) : ct.size;
     if (isStr(val) && (ct.elemType == CTID_I8 || ct.elemType == CTID_U8)) {
       std::string_view s = asStr(val)->sv();
-      size_t n = std::min<size_t>(s.size(), ct.size);
+      size_t n = std::min<size_t>(s.size(), maxBytes);
       std::memcpy(addr, s.data(), n);
-      if (n < ct.size)
+      if (n < maxBytes)
         ((u8*)addr)[n] = 0;
       return;
     }
     if (isTbl(val)) {
       LuaTable* t = asTbl(val);
       bool zeroBased = !isNil(rawGet(t, valNum(0.0)));
-      for (u32 i = 0; i < ct.nelem; i++) {
+      for (u32 i = 0; i < maxElems; i++) {
         u64 ev = rawGet(t, valNum((double)(zeroBased ? i : i + 1)));
         if (isNil(ev))
           break;
@@ -6694,7 +6757,7 @@ void VM::ffiWriteAt(u32 ctid, void* addr, u64 val) {
     }
     if (isCData(val) && asCData(val)->kind == CD_VALUE) {
       LuaCData* src = asCData(val);
-      std::memcpy(addr, src->ptr, std::min<u32>(ct.size, src->byteSize));
+      std::memcpy(addr, src->ptr, std::min<u32>(maxBytes, src->byteSize));
       return;
     }
     raiseError("ffi: cannot convert value to array '" + ct.name + "'");
@@ -6825,7 +6888,7 @@ u64 VM::ffiNew(u32 ctid, const u64* args, u64 nargs) {
   u32 totalSize = ct.size;
   u64 initIdx = 0;
   bool hasFamVla = false;
-  u32 famElemSz = 0;
+  u32 famOff = 0, famElemSz = 0;
 
   if (ct.kind == CT_ARRAY && ct.isVla) {
     if (nargs < 1)
@@ -6836,20 +6899,17 @@ u64 VM::ffiNew(u32 ctid, const u64* args, u64 nargs) {
     nelem = (u32)nd;
     totalSize = nelem * ctypes[ct.elemType].size;
     initIdx = 1;
-  } else if (ct.kind == CT_STRUCT && !ct.fields.empty()) {
-    const CType& lastFt = ctypes[ct.fields.back().ctypeId];
-    if (lastFt.kind == CT_ARRAY && lastFt.isVla) {
-      if (nargs < 1)
-        raiseError("ffi.new: flexible array struct requires element count");
-      double nd = 0;
-      if (!toNumberVal(args[0], nd) || nd < 0)
-        raiseError("ffi.new: invalid flexible array count");
-      hasFamVla = true;
-      famElemSz = ctypes[lastFt.elemType].size;
-      totalSize = ct.size + (u32)nd * famElemSz;
-      initIdx = 1;
-    }
-  } else if (ct.kind == CT_VOID || (!ct.isComplete && !hasFamVla)) {
+  } else if (LuaFfi::vlsTailInfo(*this, ct, famOff, famElemSz)) {
+    if (nargs < 1)
+      raiseError("ffi.new: flexible array struct requires element count");
+    double nd = 0;
+    if (!toNumberVal(args[0], nd) || nd < 0)
+      raiseError("ffi.new: invalid flexible array count");
+    hasFamVla = true;
+    nelem = (u32)nd;
+    totalSize = (u32)std::max<u64>(ct.size, (u64)famOff + (u64)nelem * famElemSz);
+    initIdx = 1;
+  } else if (ct.kind == CT_VOID || !ct.isComplete) {
     raiseError("ffi.new: cannot instantiate incomplete type '" + ct.name + "'");
   }
 
@@ -6900,11 +6960,12 @@ u64 VM::ffiNew(u32 ctid, const u64* args, u64 nargs) {
           ffiWriteAt(ct.elemType, (u8*)cd->ptr + (size_t)i * esz, initArgs[i]);
       }
     } else if (ct.kind == CT_STRUCT || ct.kind == CT_UNION) {
+      u32 famCap = hasFamVla ? nelem : 0;
       if (nInit == 1 && (isTbl(initArgs[0]) || (isCData(initArgs[0]) && asCData(initArgs[0])->kind == CD_VALUE && asCData(initArgs[0])->ctypeId == ctid)))
-        ffiWriteAt(ctid, cd->ptr, initArgs[0]);
+        ffiWriteAt(ctid, cd->ptr, initArgs[0], famCap);
       else
         for (u64 i = 0; i < nInit && i < ct.fields.size(); i++)
-          ffiWriteField(ct.fields[i], cd->ptr, initArgs[i]);
+          ffiWriteField(ct.fields[i], cd->ptr, initArgs[i], (i + 1 == ct.fields.size()) ? famCap : 0);
     } else if (ct.kind == CT_COMPLEX_F32 || ct.kind == CT_COMPLEX_F64) {
       if (nInit >= 2) {
         double re = 0.0, im = 0.0;
@@ -7197,7 +7258,14 @@ u64 VM::cdataGet(LuaCData* cd, u64 key, ElemIC* ic) {
         if (f.name == fnm) {
           if (!base)
             raiseError("ffi: null pointer dereference");
-          return ffiReadField(f, base, cd->anchor ? cd->anchor : cd);
+          u64 res = ffiReadField(f, base, cd->anchor ? cd->anchor : cd);
+          if (f.bitWidth == 0 && f.ctypeId < ctypes.size() && ctypes[f.ctypeId].kind == CT_ARRAY &&
+              ctypes[f.ctypeId].isVla && isCData(res) && cd->ctypeId == recTid && cd->nelem > 0) {
+            LuaCData* view = asCData(res);
+            view->nelem = cd->nelem;
+            view->byteSize = cd->nelem * ctypes[ctypes[f.ctypeId].elemType].size;
+          }
+          return res;
         }
       }
     }
@@ -7474,14 +7542,38 @@ u64 VM::cdataArith(u8 op, u64 a, u64 b) {
       res = ua - ub;
     else if (op == OP_MUL)
       res = ua * ub;
-    else if (op == OP_DIV || op == OP_IDIV) {
+    else if (op == OP_DIV) {
       if (ub == 0)
         raiseError("ffi: integer division by zero");
-      res = isUns ? (ua / ub) : (u64)((i64)ua / (i64)ub);
+      if (isUns)
+        res = ua / ub;
+      else if ((i64)ua == std::numeric_limits<i64>::min() && (i64)ub == -1)
+        res = ua;
+      else
+        res = (u64)((i64)ua / (i64)ub);
+    } else if (op == OP_IDIV) {
+      if (ub == 0)
+        raiseError("ffi: integer division by zero");
+      if (isUns)
+        res = ua / ub;
+      else if ((i64)ua == std::numeric_limits<i64>::min() && (i64)ub == -1)
+        res = ua;
+      else {
+        i64 ia = (i64)ua, ib = (i64)ub;
+        i64 q = ia / ib, r = ia % ib;
+        if (r != 0 && ((ia ^ ib) < 0))
+          q--;
+        res = (u64)q;
+      }
     } else if (op == OP_MOD) {
       if (ub == 0)
         raiseError("ffi: integer modulo by zero");
-      res = isUns ? (ua % ub) : (u64)((i64)ua % (i64)ub);
+      if (isUns)
+        res = ua % ub;
+      else if ((i64)ua == std::numeric_limits<i64>::min() && (i64)ub == -1)
+        res = 0;
+      else
+        res = (u64)((i64)ua % (i64)ub);
     } else if (op == OP_POW) {
       u64 base = ua, exp = ub, acc = 1;
       if (!isUns && (i64)exp < 0)
@@ -7527,6 +7619,61 @@ u64 VM::cdataNeg(u64 a) {
     return uns ? valCData(makeCDataU64(r)) : valCData(makeCDataI64((i64)r));
   }
   raiseError("attempt to negate cdata");
+}
+
+[[gnu::noinline, gnu::cold]] u64 VM::cdataBitBin(u8 op, u64 a, u64 b) {
+  LuaString* ev = op == OP_BAND ? sBand : op == OP_BOR ? sBor
+                                      : op == OP_BXOR  ? sBxor
+                                      : op == OP_SHL   ? sShl
+                                                       : sShr;
+  u64 mm = getMetaEvent(a, ev);
+  if (mm == TAG_NIL)
+    mm = getMetaEvent(b, ev);
+  if (mm != TAG_NIL) {
+    u64 args[2] = {a, b};
+    return callMeta(mm, ev->c_str(), args, 2, 1);
+  }
+  u64 ua = 0, ub = 0;
+  bool unA = false, unB = false;
+  if (LuaFfi::extractI64OrU64(*this, a, ua, unA) && LuaFfi::extractI64OrU64(*this, b, ub, unB)) {
+    bool isShift = (op == OP_SHL || op == OP_SHR);
+    bool isUns = isShift ? (isCData(a) ? unA : (unA || unB)) : (unA || unB);
+    u64 res = 0;
+    if (op == OP_BAND) {
+      res = ua & ub;
+    } else if (op == OP_BOR) {
+      res = ua | ub;
+    } else if (op == OP_BXOR) {
+      res = ua ^ ub;
+    } else if (op == OP_SHL) {
+      if (!unB && (i64)ub < 0) {
+        u64 sh = (u64)(-((i64)ub + 1)) + 1ull;
+        res = sh >= 64 ? 0 : (ua >> sh);
+      } else {
+        res = ub >= 64 ? 0 : (ua << ub);
+      }
+    } else if (!unB && (i64)ub < 0) {
+      u64 sh = (u64)(-((i64)ub + 1)) + 1ull;
+      res = sh >= 64 ? 0 : (ua << sh);
+    } else {
+      res = ub >= 64 ? 0 : (ua >> ub);
+    }
+    return isUns ? valCData(makeCDataU64(res)) : valCData(makeCDataI64((i64)res));
+  }
+  raiseError("attempt to perform bitwise operation on cdata");
+}
+
+[[gnu::noinline, gnu::cold]] u64 VM::cdataBitNot(u64 a) {
+  u64 mm = getMetaEvent(a, sBnot);
+  if (mm != TAG_NIL) {
+    u64 args[2] = {a, a};
+    return callMeta(mm, "__bnot", args, 2, 1);
+  }
+  u64 ua = 0;
+  bool uns = false;
+  if (LuaFfi::extractI64OrU64(*this, a, ua, uns))
+    return uns ? valCData(makeCDataU64(~ua)) : valCData(makeCDataI64((i64)(~ua)));
+  raiseError("attempt to perform bitwise operation on cdata");
 }
 
 bool VM::cdataEq(u64 a, u64 b) {
@@ -8059,16 +8206,23 @@ static std::string expandLuaPath(const char* envPrimary, const char* envFallback
 }
 
 u64 VM::callCClosure(LuaCClosure* ccl, const u64* args, u64 nargs) {
-  lua_State* L = getCState();
+  LuaThread* activeTh = threadStack.empty() ? nullptr : threadStack.back();
+  lua_State* L = (activeTh && activeTh->cState) ? activeTh->cState : getCState();
   size_t prevTop = L->stack.size();
+  size_t prevBufs = L->activeBufs.size();
   L->frames.push_back({prevTop, ccl});
   L->stack.insert(L->stack.end(), args, args + nargs);
-  LuaThread* activeTh = threadStack.empty() ? nullptr : threadStack.back();
   if (activeTh)
     activeTh->nonYieldableDepth++;
   int nres = ccl->fn(L);
   if (activeTh)
     activeTh->nonYieldableDepth--;
+  L->activeBufs.resize(prevBufs);
+  bool didYield = (L->pendingYield >= 0);
+  if (didYield) {
+    nres = L->pendingYield;
+    L->pendingYield = -1;
+  }
   if (nres < 0)
     nres = 0;
   size_t curTop = L->stack.size();
@@ -8080,6 +8234,8 @@ u64 VM::callCClosure(LuaCClosure* ccl, const u64* args, u64 nargs) {
   nret = (u32)cnt;
   L->frames.pop_back();
   L->stack.resize(prevTop);
+  if (didYield && activeTh)
+    activeTh->capiYielded = true;
   return cnt > 0 ? retBuf[0] : TAG_NIL;
 }
 
@@ -8309,6 +8465,7 @@ RIVR_LUA_API int lua_iscfunction(lua_State* L, int idx) {
 }
 RIVR_LUA_API int lua_isnil(lua_State* L, int idx) { return lua_type(L, idx) == LUA_TNIL; }
 RIVR_LUA_API int lua_isboolean(lua_State* L, int idx) { return lua_type(L, idx) == LUA_TBOOLEAN; }
+RIVR_LUA_API int lua_isthread(lua_State* L, int idx) { return lua_type(L, idx) == LUA_TTHREAD; }
 RIVR_LUA_API int lua_islightuserdata(lua_State* L, int idx) { return lua_type(L, idx) == LUA_TLIGHTUSERDATA; }
 RIVR_LUA_API int lua_isuserdata(lua_State* L, int idx) {
   int t = lua_type(L, idx);
@@ -8685,6 +8842,140 @@ RIVR_LUA_API void lua_concat(lua_State* L, int n) {
   }
 }
 
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int lua_pushthread(lua_State* L) {
+  if (L->thread) {
+    L->stack.push_back(valThread(L->thread));
+    return 0;
+  }
+  L->stack.push_back(TAG_NIL);
+  return 1;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] lua_State* lua_tothread(lua_State* L, int idx) {
+  u64 v = TAG_NIL;
+  if (!capiGetSlot(L, idx, v) || !isThread(v))
+    return nullptr;
+  LuaThread* th = asThread(v);
+  if (!th->cState) {
+    th->cState = new lua_State();
+    th->cState->vm = L->vm;
+    th->cState->thread = th;
+  }
+  return th->cState;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] lua_State* lua_newthread(lua_State* L) {
+  LuaThread* th = L->vm->makeThread(nullptr);
+  th->cState = new lua_State();
+  th->cState->vm = L->vm;
+  th->cState->thread = th;
+  L->stack.push_back(valThread(th));
+  return th->cState;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void lua_xmove(lua_State* from, lua_State* to, int n) {
+  if (from == to || n <= 0)
+    return;
+  size_t avail = from->stack.size() - from->base();
+  size_t cnt = std::min<size_t>((size_t)n, avail);
+  size_t start = from->stack.size() - cnt;
+  to->stack.insert(to->stack.end(), from->stack.begin() + (ptrdiff_t)start, from->stack.end());
+  from->stack.resize(start);
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int lua_status(lua_State* L) {
+  if (!L->thread)
+    return LUA_OK;
+  LuaThread* th = L->thread;
+  if (th->hasDeadErr)
+    return th->capiErrStatus ? th->capiErrStatus : LUA_ERRRUN;
+  if (th->status == CORO_SUSPENDED && th->started)
+    return LUA_YIELD;
+  return LUA_OK;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int lua_yield(lua_State* L, int nresults) {
+  LuaThread* th = L->thread ? L->thread : (!L->vm->threadStack.empty() ? L->vm->threadStack.back() : nullptr);
+  if (!th)
+    L->vm->raiseError("attempt to yield from outside a coroutine");
+  if (th->nonYieldableDepth > 1)
+    L->vm->raiseError("attempt to yield across metamethod/C-call boundary");
+  L->pendingYield = nresults >= 0 ? nresults : 0;
+  return -1;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int lua_resume(lua_State* L, int narg) {
+  LuaThread* th = L->thread;
+  if (!th || th->status == CORO_DEAD) {
+    L->stack.push_back(valStr(L->vm->makeStr("cannot resume dead coroutine")));
+    return LUA_ERRRUN;
+  }
+  if (th->status != CORO_SUSPENDED) {
+    L->stack.push_back(valStr(L->vm->makeStr("cannot resume non-suspended coroutine")));
+    return LUA_ERRRUN;
+  }
+  size_t b = L->base();
+  size_t avail = L->stack.size() - b;
+  size_t argc = narg > 0 ? std::min<size_t>((size_t)narg, avail) : 0;
+  std::vector<u64> rargs(argc);
+  size_t argStart = L->stack.size() - argc;
+  for (size_t i = 0; i < argc; i++)
+    rargs[i] = L->stack[argStart + i];
+  L->stack.resize(argStart);
+  if (!th->started && !th->entryFn) {
+    if (L->stack.size() <= b) {
+      L->stack.push_back(valStr(L->vm->makeStr("cannot resume without function")));
+      return LUA_ERRRUN;
+    }
+    u64 fn = L->stack.back();
+    L->stack.pop_back();
+    if (isFunc(fn)) {
+      th->entryFn = asClosure(fn);
+    } else if (isCClosure(fn)) {
+      th->started = true;
+      th->status = CORO_RUNNING;
+      L->vm->threadStack.push_back(th);
+      ErrFrame ef;
+      L->vm->initErrFrame(ef);
+      if (setjmp(ef.env) == 0) {
+        L->vm->callCClosure(asCClosure(fn), rargs.data(), rargs.size());
+        L->vm->errTop = ef.prev;
+        L->vm->threadStack.pop_back();
+        L->stack.resize(b);
+        for (u32 i = 0; i < L->vm->nret; i++)
+          L->stack.push_back(L->vm->retBuf[i]);
+        if (th->capiYielded) {
+          th->capiYielded = false;
+          th->status = CORO_SUSPENDED;
+          return LUA_YIELD;
+        }
+        th->status = CORO_DEAD;
+        return LUA_OK;
+      }
+      th->status = CORO_DEAD;
+      th->hasDeadErr = true;
+      th->deadErr = L->vm->errVal;
+      th->capiErrStatus = LUA_ERRRUN;
+      L->stack.resize(b);
+      L->stack.push_back(L->vm->errVal);
+      return LUA_ERRRUN;
+    } else {
+      L->stack.push_back(valStr(L->vm->makeStr("attempt to call a " + L->vm->typeNameOf(fn) + " value")));
+      return LUA_ERRRUN;
+    }
+  }
+  bool ok = L->vm->resumeThread(th, rargs.data(), rargs.size());
+  L->stack.resize(b);
+  if (ok) {
+    for (u32 i = 0; i < L->vm->nret; i++)
+      L->stack.push_back(L->vm->retBuf[i]);
+    return (th->status == CORO_SUSPENDED) ? LUA_YIELD : LUA_OK;
+  }
+  th->capiErrStatus = LUA_ERRRUN;
+  L->stack.push_back(L->vm->nret > 0 ? L->vm->retBuf[0] : L->vm->errVal);
+  return LUA_ERRRUN;
+}
+
 RIVR_LUA_API int luaL_error(lua_State* L, const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -8744,7 +9035,11 @@ RIVR_LUA_API lua_Integer luaL_optinteger(lua_State* L, int narg, lua_Integer def
   return lua_type(L, narg) <= LUA_TNIL ? def : luaL_checkinteger(L, narg);
 }
 
-RIVR_LUA_API void* luaL_checkudata(lua_State* L, int narg, const char* tname) {
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int luaL_argerror(lua_State* L, int narg, const char* extramsg) {
+  return luaL_error(L, "bad argument #%d (%s)", narg, extramsg ? extramsg : "");
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void* luaL_testudata(lua_State* L, int narg, const char* tname) {
   u64 v = capiGetVal(L, narg);
   if (isUserdata(v)) {
     LuaUserdata* ud = asUserdata(v);
@@ -8752,8 +9047,183 @@ RIVR_LUA_API void* luaL_checkudata(lua_State* L, int narg, const char* tname) {
     if (ud->metatable && isTbl(expected) && ud->metatable == asTbl(expected))
       return ud->data;
   }
+  return nullptr;
+}
+
+RIVR_LUA_API void* luaL_checkudata(lua_State* L, int narg, const char* tname) {
+  void* p = luaL_testudata(L, narg, tname);
+  if (p)
+    return p;
   luaL_error(L, "bad argument #%d (%s expected, got %s)", narg, tname, lua_typename(L, lua_type(L, narg)));
   return nullptr;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void luaL_buffinit(lua_State* L, luaL_Buffer* B) {
+  B->L = L;
+  B->b = L->vm->makeBuffer(64);
+  L->activeBufs.push_back({L->frames.size(), B->b});
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void luaL_addchar(luaL_Buffer* B, char c) {
+  if (B && B->b)
+    B->b->data.push_back(c);
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void luaL_addlstring(luaL_Buffer* B, const char* s, size_t l) {
+  if (B && B->b && s && l > 0)
+    B->b->data.append(s, l);
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void luaL_addstring(luaL_Buffer* B, const char* s) {
+  if (s)
+    luaL_addlstring(B, s, std::strlen(s));
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void luaL_addvalue(luaL_Buffer* B) {
+  if (!B || !B->L || !B->b || B->L->stack.empty())
+    return;
+  size_t l = 0;
+  const char* s = lua_tolstring(B->L, -1, &l);
+  if (s)
+    B->b->data.append(s, l);
+  else {
+    std::string tmp = B->L->vm->toString(B->L->stack.back());
+    B->b->data.append(tmp);
+  }
+  B->L->stack.pop_back();
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void luaL_pushresult(luaL_Buffer* B) {
+  if (!B || !B->L || !B->b)
+    return;
+  lua_State* L = B->L;
+  LuaBuffer* buf = B->b;
+  L->stack.push_back(valStr(L->vm->makeStr(buf->data)));
+  buf->data.clear();
+  for (size_t i = L->activeBufs.size(); i-- > 0;) {
+    if (L->activeBufs[i].second == buf) {
+      L->activeBufs.erase(L->activeBufs.begin() + (ptrdiff_t)i);
+      break;
+    }
+  }
+  B->b = nullptr;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int luaL_ref(lua_State* L, int t) {
+  u64 tv = capiGetVal(L, t);
+  if (L->stack.empty())
+    return LUA_REFNIL;
+  u64 val = L->stack.back();
+  L->stack.pop_back();
+  if (isNil(val))
+    return LUA_REFNIL;
+  if (!isTbl(tv))
+    return LUA_NOREF;
+  LuaTable* tbl = asTbl(tv);
+  VM& vm = *L->vm;
+  u64 head = vm.rawGet(tbl, valNum(0.0));
+  int ref = isNum(head) ? (int)asNum(head) : 0;
+  if (ref != 0) {
+    u64 next = vm.rawGet(tbl, valNum((double)ref));
+    vm.rawSet(tbl, valNum(0.0), next);
+  } else {
+    ref = (int)vm.rawTblLen(tbl) + 1;
+  }
+  vm.rawSet(tbl, valNum((double)ref), val);
+  return ref;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] void luaL_unref(lua_State* L, int t, int ref) {
+  if (ref < 0)
+    return;
+  u64 tv = capiGetVal(L, t);
+  if (!isTbl(tv))
+    return;
+  LuaTable* tbl = asTbl(tv);
+  VM& vm = *L->vm;
+  u64 head = vm.rawGet(tbl, valNum(0.0));
+  vm.rawSet(tbl, valNum((double)ref), isNil(head) ? valNum(0.0) : head);
+  vm.rawSet(tbl, valNum(0.0), valNum((double)ref));
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] const char* luaL_gsub(lua_State* L, const char* s, const char* p, const char* r) {
+  std::string_view sv(s ? s : ""), pv(p ? p : ""), rv(r ? r : "");
+  std::string out;
+  if (pv.empty()) {
+    out.assign(sv.data(), sv.size());
+  } else {
+    size_t pos = 0;
+    for (;;) {
+      size_t found = sv.find(pv, pos);
+      if (found == std::string_view::npos) {
+        out.append(sv.data() + pos, sv.size() - pos);
+        break;
+      }
+      out.append(sv.data() + pos, found - pos);
+      out.append(rv.data(), rv.size());
+      pos = found + pv.size();
+    }
+  }
+  LuaString* ls = L->vm->makeStr(out);
+  L->stack.push_back(valStr(ls));
+  return ls->c_str();
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int luaL_loadbuffer(lua_State* L, const char* buff, size_t sz, const char* name) {
+  std::string src(buff ? buff : "", sz);
+  std::string nm = name ? std::string(name) : src;
+  bool isBin = (!src.empty() && src[0] == '\x1b');
+  std::string err;
+  LuaProto* fn = isBin ? L->vm->undumpProto(src, err) : L->vm->compileStringChunk(src, nm, err);
+  if (!fn) {
+    L->stack.push_back(valStr(L->vm->makeStr(err)));
+    return LUA_ERRSYNTAX;
+  }
+  L->stack.push_back(valClosure(L->vm->makeClosure(fn)));
+  return LUA_OK;
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int luaL_loadstring(lua_State* L, const char* s) {
+  return luaL_loadbuffer(L, s, s ? std::strlen(s) : 0, s);
+}
+
+RIVR_LUA_API [[gnu::noinline, gnu::cold]] int luaL_loadfile(lua_State* L, const char* filename) {
+  std::string src, name;
+  if (filename) {
+    name = std::string("@") + filename;
+    FILE* fp = std::fopen(filename, "rb");
+    if (!fp) {
+      std::string msg = std::string("cannot open ") + filename + ": " + std::strerror(errno);
+      L->stack.push_back(valStr(L->vm->makeStr(msg)));
+      return LUA_ERRFILE;
+    }
+    char chunk[4096];
+    for (;;) {
+      size_t got = std::fread(chunk, 1, sizeof(chunk), fp);
+      if (got > 0)
+        src.append(chunk, got);
+      if (got < sizeof(chunk))
+        break;
+    }
+    std::fclose(fp);
+  } else {
+    name = "=stdin";
+    char chunk[4096];
+    for (;;) {
+      size_t got = std::fread(chunk, 1, sizeof(chunk), stdin);
+      if (got > 0)
+        src.append(chunk, got);
+      if (got < sizeof(chunk))
+        break;
+    }
+  }
+  if (src.size() >= 3 && (u8)src[0] == 0xEF && (u8)src[1] == 0xBB && (u8)src[2] == 0xBF)
+    src.erase(0, 3);
+  if (!src.empty() && src[0] == '#') {
+    size_t nl = src.find('\n');
+    src.erase(0, nl == std::string::npos ? src.size() : nl);
+  }
+  return luaL_loadbuffer(L, src.data(), src.size(), name.c_str());
 }
 
 RIVR_LUA_API void luaL_setfuncs(lua_State* L, const luaL_Reg* l, int nup) {
@@ -9197,8 +9667,12 @@ std::string VM::formatStringImpl(const std::string& fmt, const u64* args, u64 na
   auto argAt = [&](u64 i) -> u64 { return i < nargs ? args[i] : TAG_NIL; };
   auto numAt = [&](u64 i) -> double {
     double d = 0;
-    if (i < nargs && toNumberVal(args[i], d))
-      return d;
+    if (i < nargs) {
+      if (isCData(args[i]) && cdataToNumber(asCData(args[i]), d))
+        return d;
+      if (toNumberVal(args[i], d))
+        return d;
+    }
     raiseError("bad argument to 'format' (number expected)");
   };
   std::string out;
@@ -9230,7 +9704,12 @@ std::string VM::formatStringImpl(const std::string& fmt, const u64* args, u64 na
     char buf[512];
     if (spec == 'd' || spec == 'i') {
       std::string cf = fspec.substr(0, fspec.size() - 1) + "ll" + spec;
-      long long iv = (long long)numAt(ai++);
+      u64 av = argAt(ai);
+      u64 bits = 0;
+      bool uns = false;
+      long long iv = (ai < nargs && isCData(av) && LuaFfi::extractI64OrU64(*this, av, bits, uns))
+                         ? (ai++, (long long)(i64)bits)
+                         : (long long)numAt(ai++);
       int n = std::snprintf(buf, sizeof(buf), cf.c_str(), iv);
       if (n >= 0 && (size_t)n < sizeof(buf)) {
         out.append(buf, (size_t)n);
@@ -9241,8 +9720,17 @@ std::string VM::formatStringImpl(const std::string& fmt, const u64* args, u64 na
       }
     } else if (spec == 'u' || spec == 'x' || spec == 'X' || spec == 'o') {
       std::string cf = fspec.substr(0, fspec.size() - 1) + "ll" + spec;
-      double d = numAt(ai++);
-      unsigned long long uv = d < 0 ? (unsigned long long)(long long)d : (unsigned long long)d;
+      u64 av = argAt(ai);
+      u64 bits = 0;
+      bool uns = false;
+      unsigned long long uv = 0;
+      if (ai < nargs && isCData(av) && LuaFfi::extractI64OrU64(*this, av, bits, uns)) {
+        ai++;
+        uv = (unsigned long long)bits;
+      } else {
+        double d = numAt(ai++);
+        uv = d < 0 ? (unsigned long long)(long long)d : (unsigned long long)d;
+      }
       int n = std::snprintf(buf, sizeof(buf), cf.c_str(), uv);
       if (n >= 0 && (size_t)n < sizeof(buf)) {
         out.append(buf, (size_t)n);
@@ -9672,7 +10160,7 @@ static const char* cfuncShortName(u64 id) {
       }
     }
   }
-  return setRet(VAL_TRUE);
+  return setRet(valFile(f));
 }
 
 [[gnu::noinline]] u64 VM::makeLinesImpl(LuaFile* f, bool closeOnEof, const u64* args, u64 nargs, u64 fmtStart) {
@@ -10479,8 +10967,17 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     }
     if (opt == "isrunning")
       return setRet(valBool(!gcStopped));
-    if (opt == "incremental" || opt == "generational")
-      return setRet(valStr(makeStr("incremental")));
+    if (opt == "incremental" || opt == "generational") {
+      const char* prev = gcGenerational ? "generational" : "incremental";
+      gcGenerational = (opt == "generational");
+      if (!gcGenerational) {
+        if (nargs >= 2 && !isNil(args[1]))
+          gcPause = (u32)std::max(100, (int)numArg(1));
+        if (nargs >= 3 && !isNil(args[2]))
+          gcStepMul = (u32)std::max(1, (int)numArg(2));
+      }
+      return setRet(valStr(makeStr(prev)));
+    }
     raiseError("bad argument #1 to 'collectgarbage' (invalid option '" + opt + "')");
   }
 
@@ -13345,7 +13842,25 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     if (ct.kind == CT_ARRAY && ct.isVla) {
       if (nargs < 2 || isNil(args[1]))
         return setRet(TAG_NIL);
-      return setRet(valNum((double)((u64)numArg(1) * ctypes[ct.elemType].size)));
+      double nd = numArg(1);
+      if (nd < 0)
+        return setRet(TAG_NIL);
+      u64 sz = (u64)nd * ctypes[ct.elemType].size;
+      if (sz >= 0x80000000ull)
+        return setRet(TAG_NIL);
+      return setRet(valNum((double)sz));
+    }
+    u32 famOff = 0, famElemSz = 0;
+    if (LuaFfi::vlsTailInfo(*this, ct, famOff, famElemSz)) {
+      if (nargs < 2 || isNil(args[1]))
+        return setRet(TAG_NIL);
+      double nd = numArg(1);
+      if (nd < 0)
+        return setRet(TAG_NIL);
+      u64 sz = std::max<u64>(ct.size, (u64)famOff + (u64)nd * famElemSz);
+      if (sz >= 0x80000000ull)
+        return setRet(TAG_NIL);
+      return setRet(valNum((double)sz));
     }
     if (ct.kind == CT_VOID || !ct.isComplete)
       return setRet(TAG_NIL);
@@ -13383,14 +13898,23 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     u32 tid = ffiResolveType(arg(0), "istype");
     u64 obj = arg(1);
     bool match = false;
-    auto isSamePointee = [&](u32 ea, u32 eb) -> bool {
+    auto isSamePointee = [&](auto& self, u32 ea, u32 eb) -> bool {
       if (ea == eb)
         return true;
       if (ea >= ctypes.size() || eb >= ctypes.size())
         return false;
       const CType &ca = ctypes[ea], &cb = ctypes[eb];
       if (ca.kind == CT_PTR && cb.kind == CT_PTR)
-        return ca.elemType == cb.elemType;
+        return self(self, ca.elemType, cb.elemType);
+      if (ca.kind == CT_FUNC && cb.kind == CT_FUNC) {
+        if (ca.isVararg != cb.isVararg || ca.paramTypes.size() != cb.paramTypes.size() ||
+            !self(self, ca.elemType, cb.elemType))
+          return false;
+        for (size_t i = 0; i < ca.paramTypes.size(); i++)
+          if (!self(self, ca.paramTypes[i], cb.paramTypes[i]))
+            return false;
+        return true;
+      }
       auto isIntKind = [](CTypeKind k) {
         return k >= CT_I8 && k <= CT_U64;
       };
@@ -13404,7 +13928,7 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
         match = true;
       } else if (otid < ctypes.size() && tid < ctypes.size()) {
         const CType &a = ctypes[tid], &b = ctypes[otid];
-        if (a.kind == CT_PTR && b.kind == CT_PTR && isSamePointee(a.elemType, b.elemType))
+        if (a.kind == CT_PTR && b.kind == CT_PTR && isSamePointee(isSamePointee, a.elemType, b.elemType))
           match = true;
         else if (a.kind == CT_ARRAY && b.kind == CT_ARRAY && a.elemType == b.elemType && !a.isVla && !b.isVla && a.nelem == b.nelem)
           match = true;
@@ -17055,6 +17579,29 @@ u64 VM::execBytecode(LuaThread* th, LuaClosure* cl, u64* args, u64 nargs, const 
           u64 first = isCFunc(callee)      ? callCFunc(asCFunc(callee), argPtr, totalArgs)
                       : isCClosure(callee) ? callCClosure(asCClosure(callee), argPtr, totalArgs)
                                            : cdataCall(asCData(callee), argPtr, totalArgs, ic.nwant);
+          if (__builtin_expect(th->capiYielded, 0)) {
+            th->capiYielded = false;
+            if (isTail) {
+              if (th->frames.back().isPcall) {
+                CallFrame& fr = th->frames.back();
+                fr.pc = pc;
+                fr.callKind = 7;
+              } else {
+                closeTBCLevel(th, base, false);
+                closeUpvalsIn(th->openUpvals, th->vstack.data() + base);
+                th->vtop = base;
+                th->frames.pop_back();
+              }
+            } else {
+              CallFrame& fr = th->frames.back();
+              fr.pc = pc;
+              fr.callKind = 0;
+              fr.retDst = bc.a;
+              fr.nwant = ic.nwant;
+            }
+            th->status = CORO_SUSPENDED;
+            return TAG_NIL;
+          }
           if (isTail) {
             if (nret == 1)
               retBuf[0] = first;
@@ -30450,6 +30997,107 @@ static int capiNewUv(lua_State* L) {
   lua_newuserdatauv(L, sizeof(i64), (int)nuv);
   return 1;
 }
+[[gnu::noinline, gnu::cold]] static int capiYieldHelper(lua_State* L) {
+  lua_Integer x = luaL_checkinteger(L, 1);
+  lua_pushinteger(L, x * 2);
+  lua_pushstring(L, "cyield");
+  return lua_yield(L, 2);
+}
+[[gnu::noinline, gnu::cold]] static int capiThreadTest(lua_State* L) {
+  lua_State* co = lua_newthread(L);
+  if (!lua_isthread(L, -1) || lua_tothread(L, -1) != co || lua_status(co) != LUA_OK)
+    luaL_error(L, "newthread/status check failed");
+  const char* src = "local y, x = ...; local a, b = y(x); return a + b";
+  if (luaL_loadbuffer(L, src, std::strlen(src), "=co_chunk") != LUA_OK)
+    luaL_error(L, "loadbuffer failed in thread test");
+  lua_pushcfunction(L, capiYieldHelper);
+  lua_pushinteger(L, 21);
+  lua_xmove(L, co, 3);
+  int st1 = lua_resume(co, 2);
+  if (st1 != LUA_YIELD || lua_status(co) != LUA_YIELD || lua_gettop(co) != 2)
+    luaL_error(L, "first resume/yield check failed");
+  lua_Integer y1 = lua_tointeger(co, 1);
+  const char* y2 = lua_tolstring(co, 2, nullptr);
+  if (y1 != 42 || !y2 || std::string_view(y2) != "cyield")
+    luaL_error(L, "yielded values mismatch");
+  lua_pushinteger(co, 100);
+  lua_pushinteger(co, 58);
+  int st2 = lua_resume(co, 2);
+  if (st2 != LUA_OK || lua_status(co) != LUA_OK || lua_gettop(co) != 1)
+    luaL_error(L, "second resume check failed");
+  lua_xmove(co, L, 1);
+  return 1;
+}
+[[gnu::noinline, gnu::cold]] static int capiBufferTest(lua_State* L) {
+  luaL_Buffer b;
+  luaL_buffinit(L, &b);
+  luaL_addchar(&b, '[');
+  luaL_addlstring(&b, "ab\0c", 4);
+  luaL_addstring(&b, ":");
+  lua_pushinteger(L, 99);
+  luaL_addvalue(&b);
+  luaL_addchar(&b, ']');
+  luaL_pushresult(&b);
+  return 1;
+}
+[[gnu::noinline, gnu::cold]] static int capiRefTest(lua_State* L) {
+  lua_createtable(L, 0, 0);  // stack[1] = ref table
+  int tblIdx = lua_gettop(L);
+  lua_pushnil(L);
+  if (luaL_ref(L, tblIdx) != LUA_REFNIL)
+    luaL_error(L, "nil ref check failed");
+  lua_pushstring(L, "first");
+  int r1 = luaL_ref(L, tblIdx);
+  lua_pushstring(L, "second");
+  int r2 = luaL_ref(L, tblIdx);
+  luaL_unref(L, tblIdx, r1);
+  lua_pushstring(L, "reused");
+  int r3 = luaL_ref(L, tblIdx);
+  if (r3 != r1 || r2 == r1)
+    luaL_error(L, "ref reuse check failed");
+  lua_rawgeti(L, tblIdx, r3);
+  lua_rawgeti(L, tblIdx, r2);
+  lua_concat(L, 2);
+  luaL_unref(L, tblIdx, r2);
+  luaL_unref(L, tblIdx, r3);
+  return 1;
+}
+[[gnu::noinline, gnu::cold]] static int capiGsubTest(lua_State* L) {
+  const char* s = luaL_checklstring(L, 1, nullptr);
+  const char* p = luaL_checklstring(L, 2, nullptr);
+  const char* r = luaL_checklstring(L, 3, nullptr);
+  luaL_gsub(L, s, p, r);
+  return 1;
+}
+[[gnu::noinline, gnu::cold]] static int capiTestUdata(lua_State* L) {
+  void* p = luaL_testudata(L, 1, "CapiCounter");
+  lua_pushboolean(L, p != nullptr);
+  return 1;
+}
+[[gnu::noinline, gnu::cold]] static int capiArgError(lua_State* L) {
+  return luaL_argerror(L, 1, "custom bad arg");
+}
+[[gnu::noinline, gnu::cold]] static int capiLoadTest(lua_State* L) {
+  const char* path = luaL_checklstring(L, 1, nullptr);
+  if (luaL_loadstring(L, "return 10 + 20") != LUA_OK)
+    luaL_error(L, "loadstring failed");
+  lua_call(L, 0, 1);
+  lua_Integer v1 = lua_tointeger(L, -1);
+  lua_settop(L, -2);
+  if (luaL_loadstring(L, "return +") == LUA_OK)
+    luaL_error(L, "expected syntax error from loadstring");
+  lua_settop(L, -2);
+  if (luaL_loadfile(L, path) != LUA_OK)
+    luaL_error(L, "loadfile failed");
+  lua_call(L, 0, 1);
+  lua_Integer v2 = lua_tointeger(L, -1);
+  lua_settop(L, -2);
+  if (luaL_loadfile(L, "/nonexistent_rivr_capi_file.lua") != LUA_ERRFILE)
+    luaL_error(L, "expected LUA_ERRFILE for missing file");
+  lua_settop(L, -2);
+  lua_pushinteger(L, v1 + v2);
+  return 1;
+}
 static int luaopen_capi_test(lua_State* L) {
   if (luaL_newmetatable(L, "CapiCounter")) {
     static const luaL_Reg mtRegs[] = {
@@ -30477,6 +31125,13 @@ static int luaopen_capi_test(lua_State* L) {
       {"throw_obj", capiThrowObj},
       {"lightud", capiMakeLightUD},
       {"gc_sum", capiGetGcSum},
+      {"thread_test", capiThreadTest},
+      {"buffer_test", capiBufferTest},
+      {"ref_test", capiRefTest},
+      {"gsub_test", capiGsubTest},
+      {"test_udata", capiTestUdata},
+      {"arg_error", capiArgError},
+      {"load_test", capiLoadTest},
       {nullptr, nullptr},
   };
   luaL_register(L, "_capi_test", modRegs);
@@ -32168,6 +32823,203 @@ function core4_test()
 end
 )lua",
        "return core4_test()"},
+      {"lua-core5",
+       R"lua(
+function core5_test()
+  local ffi = require("ffi")
+  local bit = require("bit")
+
+  -- 1. 64-bit integer literals (LL / ULL / hex / binary), arith, bitwise, relational, format
+  local a = 123LL
+  local b = 123ULL
+  local umax = 0xffffffffffffffffULL
+  local neg1 = -1LL
+  local h10 = 0x10LL
+  local bin = 0b101010ULL
+  assert(tostring(a) == "123LL" and tostring(b) == "123ULL")
+  assert(tostring(umax) == "18446744073709551615ULL" and tostring(neg1) == "-1LL")
+  assert(tonumber(h10) == 16 and tonumber(bin) == 42)
+  assert(a + 7LL == 130LL and a - 23LL == 100LL and a * 2LL == 246LL)
+  assert(-7LL / 2LL == -3LL and -7LL // 2LL == -4LL and -7LL % 2LL == -1LL)
+  assert(2LL ^ 40LL == 1099511627776LL and -a == -123LL)
+  assert(10LL < 20LL and 10LL <= 10LL and not (20LL < 10LL) and 123LL == 123 and 123ULL == 123LL)
+  -- 64-bit bitwise operators (&, |, ~, <<, >>, unary ~) & bit.*
+  local big = 0x123456789abcdef0ULL
+  assert((big & 0xffffULL) == 0xdef0ULL)
+  assert(((0x100000000ULL | 0x55ULL) ~ 0x0fULL) == 0x10000005aULL)
+  assert((1ULL << 60) == 0x1000000000000000ULL)
+  assert((big >> 32) == 0x12345678ULL)
+  assert((~0ULL) == umax and (~0LL) == -1LL)
+  assert(bit.band(big, 0xffULL) == 0xf0ULL and bit.rshift(big, 56) == 0x12ULL)
+  assert(bit.tohex(big) == "123456789abcdef0")
+  -- 64-bit string.format (%d, %i, %u, %x, %X, %o)
+  assert(string.format("%d|%i", 9223372036854775807LL, -9223372036854775807LL - 1LL) ==
+         "9223372036854775807|-9223372036854775808")
+  assert(string.format("%u|%x|%X|%o", umax, big, 0xdeadbeef0123ULL, 0x1ffffffffULL) ==
+         "18446744073709551615|123456789abcdef0|DEADBEEF0123|77777777777")
+
+  -- 2. FFI: bitfields, anonymous nested struct/union, VLA/FAM, callbacks (qsort), core helpers
+  ffi.cdef[[
+    struct c5_bf { uint32_t a:3; uint32_t b:5; int32_t s:4; };
+    struct c5_anon {
+      union {
+        uint32_t u;
+        struct { uint16_t lo, hi; };
+      };
+    };
+    struct c5_buf { int n; uint8_t data[?]; };
+    void qsort(void *base, size_t nmemb, size_t size,
+               int (*compar)(const void *, const void *));
+  ]]
+  local bf = ffi.new("struct c5_bf")
+  bf.a = 5
+  bf.b = 27
+  bf.s = -3
+  assert(bf.a == 5 and bf.b == 27 and bf.s == -3 and ffi.sizeof(bf) == 4)
+  bf.a = 15  -- masked to 3 bits => 7
+  assert(bf.a == 7 and bf.b == 27 and bf.s == -3)
+  local boff, bbit, bwid = ffi.offsetof("struct c5_bf", "s")
+  assert(boff == 0 and bbit == 8 and bwid == 4)
+
+  local an = ffi.new("struct c5_anon")
+  an.u = 0x12345678
+  if ffi.abi("le") then
+    assert(an.lo == 0x5678 and an.hi == 0x1234)
+    an.hi = 0xabcd
+    assert(an.u == 0xabcd5678)
+  end
+  assert(ffi.offsetof("struct c5_anon", "hi") == 2 and ffi.alignof("struct c5_anon") == 4)
+
+  local vla = ffi.new("int[?]", 5, 10, 20, 30, 40, 50)
+  assert(ffi.sizeof(vla) == 20 and ffi.sizeof("int[?]", 5) == 20 and vla[0] == 10 and vla[4] == 50)
+  local buf = ffi.new("struct c5_buf", 6, { n = 6, data = { 1, 2, 3, 4, 5, 6 } })
+  assert(ffi.sizeof("struct c5_buf", 6) == 10 and ffi.sizeof(buf) == 10 and ffi.sizeof(buf.data) == 6)
+  assert(buf.n == 6 and buf.data[0] == 1 and buf.data[5] == 6)
+
+  -- Callback + libc qsort + cb:set + cb:free
+  local arr = ffi.new("int[5]", { 50, 10, 40, 20, 30 })
+  local cb = ffi.cast("int(*)(const void*, const void*)", function(pa, pb)
+    local ia = ffi.cast("const int*", pa)[0]
+    local ib = ffi.cast("const int*", pb)[0]
+    return ia - ib
+  end)
+  assert(ffi.istype("int(*)(const void*, const void*)", cb))
+  ffi.C.qsort(arr, 5, ffi.sizeof("int"), cb)
+  assert(arr[0] == 10 and arr[1] == 20 and arr[2] == 30 and arr[3] == 40 and arr[4] == 50)
+  cb:set(function(pa, pb)
+    local ia = ffi.cast("const int*", pa)[0]
+    local ib = ffi.cast("const int*", pb)[0]
+    return ib - ia
+  end)
+  ffi.C.qsort(arr, 5, ffi.sizeof("int"), cb)
+  assert(arr[0] == 50 and arr[1] == 40 and arr[2] == 30 and arr[3] == 20 and arr[4] == 10)
+  cb:free()
+
+  -- ffi.os, arch, abi, errno, copy, fill, string, typeof, metatype, gc
+  assert(type(ffi.os) == "string" and #ffi.os > 0 and type(ffi.arch) == "string" and #ffi.arch > 0)
+  assert(ffi.abi("64bit") == true and ffi.abi("fpu") == true and (ffi.abi("le") ~= ffi.abi("be")))
+  local oldErr = ffi.errno(22)
+  assert(ffi.errno(oldErr) == 22)
+  local cbuf = ffi.new("char[16]")
+  ffi.fill(cbuf, 16, 0)
+  ffi.copy(cbuf, "rivr-ffi")
+  assert(ffi.string(cbuf) == "rivr-ffi" and ffi.string(cbuf, 4) == "rivr")
+  local gcHit = 0
+  do
+    local tmp = ffi.gc(ffi.new("int[1]", 7), function() gcHit = gcHit + 1 end)
+    assert(tmp[0] == 7)
+  end
+  collectgarbage("collect")
+  assert(gcHit == 1)
+  local ptMt = ffi.metatype(ffi.typeof("struct { int x, y; }"), {
+    __add = function(u, v) return u.x + v.x + u.y + v.y end,
+  })
+  assert(ptMt(2, 3) + ptMt(4, 5) == 14)
+
+  -- 3. C API extensions (_capi_test)
+  local capi = require("_capi_test")
+  assert(capi.thread_test() == 158)
+  assert(capi.buffer_test() == "[ab\0c:99]")
+  assert(capi.ref_test() == "reusedsecond")
+  assert(capi.gsub_test("foo-bar-foo", "foo", "baz") == "baz-bar-baz")
+  local ctr = capi.new(7)
+  assert(capi.test_udata(ctr) == true and capi.test_udata({}) == false and capi.test_udata(123) == false)
+  local okAe, errAe = pcall(capi.arg_error, 1)
+  assert(not okAe and string.find(errAe, "custom bad arg", 1, true) ~= nil)
+  local lfPath = os.tmpname()
+  do
+    local lf <close> = assert(io.open(lfPath, "w"))
+    lf:write("return 12\n")
+  end
+  assert(capi.load_test(lfPath) == 42)
+  os.remove(lfPath)
+
+  -- 4. warn, collectgarbage 5.4, patterns (%g/%z/%f/()/plain), string.dump(fn, true), file:write chain & read, os.setlocale
+  warn("@on")
+  warn("c5", " test")
+  warn("@off")
+  assert(not pcall(warn))
+  assert(collectgarbage("isrunning") == true)
+  collectgarbage("stop")
+  assert(collectgarbage("isrunning") == false)
+  collectgarbage("restart")
+  assert(collectgarbage("isrunning") == true)
+  local m1 = collectgarbage("generational")
+  local m2 = collectgarbage("incremental", 200, 200)
+  assert(m1 == "incremental" and m2 == "generational")
+
+  -- Patterns: %g/%G, %z, %f[set], empty capture (), plain find with negative init
+  local gMatched = {}
+  for w in string.gmatch("a! \t\nZ9", "%g+") do gMatched[#gMatched + 1] = w end
+  assert(#gMatched == 2 and gMatched[1] == "a!" and gMatched[2] == "Z9")
+  assert(string.match("a\t!", "%G") == "\t")
+  assert(string.find("ab\0cd", "%z") == 3)
+  local fWords = {}
+  for w in string.gmatch("the quick fox", "%f[%a]%a+") do fWords[#fWords + 1] = w end
+  assert(table.concat(fWords, ",") == "the,quick,fox")
+  local p1, p2 = string.match("hello", "()ell()")
+  assert(p1 == 2 and p2 == 5)
+  local fi, fj = string.find("foo.bar.foo.bar", "foo.bar", -8, true)
+  assert(fi == 9 and fj == 15)
+
+  -- string.dump(fn, true) strips debug info and still round-trips
+  local function dumpTarget(x, y)
+    local localWithLongName = x * 3 + y
+    return localWithLongName + 1
+  end
+  local dFull = string.dump(dumpTarget, false)
+  local dStrip = string.dump(dumpTarget, true)
+  assert(#dStrip < #dFull)
+  assert(assert(load(dStrip))(4, 5) == 18)
+
+  -- io.write / file:write chaining & multi-arg file:read
+  local ioP = os.tmpname()
+  do
+    local f <close> = assert(io.open(ioP, "w"))
+    local r = f:write("42 ", "alpha\n"):write("beta\n"):write("XYZrest")
+    assert(r == f)
+    local prevOut = io.output()
+    io.output(f)
+    assert(io.write("!"):write("?") == f)
+    io.output(prevOut)
+  end
+  do
+    local f <close> = assert(io.open(ioP, "r"))
+    local rn, rl, rL, r3, ra = f:read("n", "l", "L", 3, "a")
+    assert(rn == 42 and rl == " alpha" and rL == "beta\n" and r3 == "XYZ" and ra == "rest!?")
+  end
+  os.remove(ioP)
+
+  -- os.setlocale query & restore
+  local curLoc = os.setlocale(nil, "numeric")
+  assert(type(curLoc) == "string" and #curLoc > 0)
+  assert(os.setlocale("C", "numeric") == "C")
+  assert(os.setlocale(curLoc, "numeric") == curLoc)
+
+  return 158 + 42 + 18 + arr[0]
+end
+)lua",
+       "return core5_test()"},
   };
 
   // Verify LUA_PATH / LUA_CPATH ';;' default substitution
