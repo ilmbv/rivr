@@ -3051,6 +3051,8 @@ struct VM {
     errTop = &ef;
   }
   u64 callErrHandlerProtected(u64 handler, u64 val) {
+    if (activeErrCFrames >= 64)
+      return valStr(makeStr("error in error handling"));
     ErrFrame hef;
     initErrFrame(hef);
     int savedC = activeErrCFrames;
@@ -10070,7 +10072,81 @@ std::string VM::formatStringImpl(const std::string& fmt, const u64* args, u64 na
   return out;
 }
 
-u64 VM::readFileImpl(LuaFile* f, const u64* fmts, u64 nfmts) {
+[[gnu::noinline, gnu::cold]] static bool readLuaNumber(FILE* fp, double& out) {
+  int c;
+  do {
+    c = std::fgetc(fp);
+  } while (c != EOF && std::isspace((unsigned char)c));
+  if (c == EOF)
+    return false;
+  char buf[204];
+  size_t n = 0;
+  bool tooLong = false;
+  auto push = [&](int ch) {
+    if (n < 200)
+      buf[n++] = (char)ch;
+    else
+      tooLong = true;
+  };
+  if (c == '+' || c == '-') {
+    push(c);
+    c = std::fgetc(fp);
+  }
+  bool isHex = false, hasDig = false;
+  if (c == '0') {
+    push(c);
+    hasDig = true;
+    c = std::fgetc(fp);
+    if (c == 'x' || c == 'X') {
+      push(c);
+      isHex = true;
+      hasDig = false;
+      c = std::fgetc(fp);
+    }
+  }
+  auto isD = [&](int ch) { return ch != EOF && (isHex ? std::isxdigit((unsigned char)ch) : std::isdigit((unsigned char)ch)); };
+  while (isD(c)) {
+    push(c);
+    hasDig = true;
+    c = std::fgetc(fp);
+  }
+  if (c == '.') {
+    push(c);
+    c = std::fgetc(fp);
+    while (isD(c)) {
+      push(c);
+      hasDig = true;
+      c = std::fgetc(fp);
+    }
+  }
+  bool badExp = false;
+  if (hasDig && ((isHex && (c == 'p' || c == 'P')) || (!isHex && (c == 'e' || c == 'E')))) {
+    push(c);
+    c = std::fgetc(fp);
+    if (c == '+' || c == '-') {
+      push(c);
+      c = std::fgetc(fp);
+    }
+    bool hasExpDig = false;
+    while (c != EOF && std::isdigit((unsigned char)c)) {
+      push(c);
+      hasExpDig = true;
+      c = std::fgetc(fp);
+    }
+    if (!hasExpDig)
+      badExp = true;
+  }
+  if (c != EOF)
+    std::ungetc(c, fp);
+  if (!hasDig || badExp || tooLong)
+    return false;
+  buf[n] = '\0';
+  char* end = nullptr;
+  out = std::strtod(buf, &end);
+  return end == buf + n;
+}
+
+[[gnu::noinline, gnu::cold]] u64 VM::readFileImpl(LuaFile* f, const u64* fmts, u64 nfmts) {
   FILE* fp = f->fp;
   u64 defaultFmt = valStr(makeStr("*l"));
   if (nfmts == 0) {
@@ -10113,7 +10189,7 @@ u64 VM::readFileImpl(LuaFile* f, const u64* fmts, u64 nfmts) {
         p++;
       if (*p == 'n') {
         double d = 0.0;
-        if (std::fscanf(fp, "%lf", &d) == 1)
+        if (readLuaNumber(fp, d))
           results.push_back(valNum(d));
         else {
           results.push_back(TAG_NIL);
@@ -11806,8 +11882,10 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
     u64 val = TAG_NIL;
     if (nargs == 2) {
       val = args[1];
-    } else if (nargs >= 3) {
+    } else if (nargs == 3) {
       pos = (i64)numArg(1);
+      if (pos < 1 || pos > e)
+        raiseError("bad argument #2 to 'insert' (position out of bounds)");
       val = args[2];
       for (i64 i = e; i > pos; i--)
         rawSet(t, valNum((double)i), rawGet(t, valNum((double)(i - 1))));
@@ -11827,7 +11905,9 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       tblDemoteInt(t);
     i64 e = rawTblLen(t);
     i64 pos = (nargs >= 2 && !isNil(args[1])) ? (i64)numArg(1) : e;
-    if (e == 0 || pos < 1 || pos > e)
+    if (pos != e && (pos < 1 || pos > e + 1))
+      raiseError("bad argument #2 to 'remove' (position out of bounds)");
+    if (e == 0 || pos > e)
       return setRet(TAG_NIL);
     u64 res = rawGet(t, valNum((double)pos));
     if ((t->flags & TF_NUM_MODE) && e == (i64)t->arrLen) {
@@ -12329,6 +12409,8 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
       }
       case LuaPack::K_STRING: {
         std::string s = strArg(ai++);
+        if (sz < 8 && (u64)s.size() >= (1ull << (sz * 8)))
+          raiseError("string length does not fit in given size");
         LuaPack::packInt(out, (u64)s.size(), false, h.little, sz, *this);
         out.append(s);
         break;
@@ -13671,6 +13753,18 @@ u64 VM::callCFunc(u64 id, const u64* args, u64 nargs) {
   case CF_IO_OPEN: {
     std::string path = strArg(0);
     std::string mode = (nargs >= 2 && !isNil(args[1])) ? strArg(1) : "r";
+    size_t mi = 0, mn = mode.size();
+    bool modeOk = (mi < mn && (mode[mi] == 'r' || mode[mi] == 'w' || mode[mi] == 'a'));
+    if (modeOk) {
+      mi++;
+      if (mi < mn && mode[mi] == '+')
+        mi++;
+      if (mi < mn && mode[mi] == 'b')
+        mi++;
+      modeOk = (mi == mn);
+    }
+    if (!modeOk)
+      raiseError("bad argument #2 to 'open' (invalid mode)");
     FILE* fp = std::fopen(path.c_str(), mode.c_str());
     if (!fp)
       return retErrno3(errno, &path);
@@ -14797,13 +14891,10 @@ struct Lexer {
 
   bool readLongString(int eqs, std::string* out) {
     pos += (size_t)eqs + 2;  // skip `[=[`
-    if (pos < len && src[pos] == '\r') {
-      pos++;
-      if (pos < len && src[pos] == '\n')
+    if (pos < len && (src[pos] == '\r' || src[pos] == '\n')) {
+      char first = src[pos++];
+      if (pos < len && (src[pos] == '\r' || src[pos] == '\n') && src[pos] != first)
         pos++;
-      line++;
-    } else if (pos < len && src[pos] == '\n') {
-      pos++;
       line++;
     }
     if (out)
@@ -14822,8 +14913,12 @@ struct Lexer {
         }
       }
       char c = src[pos++];
-      if (c == '\n')
+      if (c == '\r' || c == '\n') {
+        if (pos < len && (src[pos] == '\r' || src[pos] == '\n') && src[pos] != c)
+          pos++;
         line++;
+        c = '\n';
+      }
       if (out)
         out->push_back(c);
     }
@@ -14839,9 +14934,13 @@ struct Lexer {
       } else if (c == '-' && pos + 1 < len && src[pos + 1] == '-') {
         pos += 2;
         int eqs = checkLongBracket();
-        if (eqs >= 0)
-          readLongString(eqs, nullptr);
-        else
+        if (eqs >= 0) {
+          if (!readLongString(eqs, nullptr)) {
+            err = "unfinished long comment";
+            tok = TK_EOF;
+            return;
+          }
+        } else
           while (pos < len && src[pos] != '\n')
             pos++;
       } else
@@ -14855,7 +14954,11 @@ struct Lexer {
     if (c == '[') {
       int eqs = checkLongBracket();
       if (eqs >= 0) {
-        readLongString(eqs, &text);
+        if (!readLongString(eqs, &text)) {
+          err = "unfinished long string";
+          tok = TK_EOF;
+          return;
+        }
         tok = TK_STR;
         return;
       }
@@ -15034,11 +15137,8 @@ struct Lexer {
               tok = TK_EOF;
               return;
             }
-          } else if (e == '\n') {
-            line++;
-            text.push_back('\n');
-          } else if (e == '\r') {
-            if (pos < len && src[pos] == '\n')
+          } else if (e == '\n' || e == '\r') {
+            if (pos < len && (src[pos] == '\n' || src[pos] == '\r') && src[pos] != e)
               pos++;
             line++;
             text.push_back('\n');
@@ -15055,12 +15155,20 @@ struct Lexer {
           } else
             text.push_back(e);
         } else {
-          if (src[pos] == '\n')
-            line++;
+          if (src[pos] == '\n' || src[pos] == '\r') {
+            err = "unfinished string";
+            tok = TK_EOF;
+            return;
+          }
           text.push_back(src[pos++]);
         }
       }
-      pos += (pos < len);
+      if (pos >= len || src[pos] != c) {
+        err = "unfinished string";
+        tok = TK_EOF;
+        return;
+      }
+      pos++;
       tok = TK_STR;
       return;
     }
@@ -15804,6 +15912,10 @@ struct Parser {
       res.reg = allocReg();
       emit(OP_LOADK, res.reg, addConst(v));
     } else if (accept(TK_DOTS)) {
+      if (!cur->fn->isVararg) {
+        fail("cannot use '...' outside a vararg function");
+        return {allocReg(), false, 0};
+      }
       res.reg = allocReg();
       res.multPc = emit(OP_VARARG, res.reg, 1);
       res.isMult = true;
@@ -16533,10 +16645,37 @@ struct Parser {
       patchMultWant(firstRes, 0);
       return;
     }
+    auto snapshotLv = [&](LVal& lv, bool onlyCaptured) {
+      if (lv.kind != LVal::INDEX && lv.kind != LVal::INDEX_INT && lv.kind != LVal::FIELD)
+        return;
+      auto needSnap = [&](u32 r) -> bool {
+        if (r >= baseFree)
+          return false;
+        if (!onlyCaptured)
+          return true;
+        for (const Local& loc : cur->locals)
+          if (loc.reg == r && loc.captured)
+            return true;
+        return false;
+      };
+      if (needSnap(lv.reg)) {
+        u32 tmp = allocReg();
+        emit(OP_MOVE, tmp, lv.reg);
+        lv.reg = tmp;
+      }
+      if (lv.kind == LVal::INDEX && needSnap(lv.keyReg)) {
+        u32 tmp = allocReg();
+        emit(OP_MOVE, tmp, lv.keyReg);
+        lv.keyReg = tmp;
+      }
+    };
+    if (lex.tok == TK_COMMA)
+      snapshotLv(firstLv, true);
     std::vector<LVal> lvs = {firstLv};
     while (accept(TK_COMMA)) {
       LVal lv;
       parsePostfix(&lv, nullptr);
+      snapshotLv(lv, true);
       lvs.push_back(lv);
     }
     expect(TK_ASSIGN, "'='");
@@ -16570,6 +16709,7 @@ struct Parser {
       }
     };
     if (lvs.size() == 1) {
+      snapshotLv(lvs[0], true);
       u32 saved = cur->freeReg;
       ExprRes er = parseExprEx();
       u32 vr = er.reg;
@@ -16589,13 +16729,39 @@ struct Parser {
         }
       }
       emitStoreLv(lvs[0], vr);
-      cur->freeReg = saved;
+      cur->freeReg = baseFree;
       return;
     }
     u32 rhsBase = cur->freeReg;
     parseExplistTo(rhsBase, (u32)lvs.size());
+    // Preserve LHS table/key registers overwritten by any later LVal::REG store (right-to-left store order)
+    for (size_t k = 0; k + 1 < lvs.size(); k++) {
+      LVal& lv = lvs[k];
+      if (lv.kind != LVal::INDEX && lv.kind != LVal::INDEX_INT && lv.kind != LVal::FIELD)
+        continue;
+      bool regConf = false, keyConf = false;
+      for (size_t m = k + 1; m < lvs.size(); m++) {
+        if (lvs[m].kind == LVal::REG) {
+          if (lvs[m].reg == lv.reg)
+            regConf = true;
+          if (lv.kind == LVal::INDEX && lvs[m].reg == lv.keyReg)
+            keyConf = true;
+        }
+      }
+      if (regConf) {
+        u32 tmp = allocReg();
+        emit(OP_MOVE, tmp, lv.reg);
+        lv.reg = tmp;
+      }
+      if (keyConf) {
+        u32 tmp = allocReg();
+        emit(OP_MOVE, tmp, lv.keyReg);
+        lv.keyReg = tmp;
+      }
+    }
     for (int i = (int)lvs.size() - 1; i >= 0; i--)
       emitStoreLv(lvs[(size_t)i], rhsBase + (u32)i);
+    cur->freeReg = baseFree;
   }
 
   void parseBlock() {
@@ -19536,6 +19702,7 @@ static void hostForPrepCheck(VM* vm, u64* triple) {
   triple[1] = valNum(b);
   triple[2] = valNum(c);
 }
+[[gnu::noinline, gnu::cold]] static void hostStackOverflow(VM* vm) { vm->raiseError("stack overflow"); }
 
 // ── RIR SSA JIT Helpers ─────────────────────────────────────────────────────
 // Disjoint TBAA classes for Lua VM heap structures (sound: every memory location
@@ -19881,6 +20048,7 @@ enum HostId : u8 {
   HID_INTRIN,
   HID_FORPREP_CHECK,
   HID_DEOPT,
+  HID_STACK_OVERFLOW,
   HID_COUNT
 };
 
@@ -19960,6 +20128,7 @@ struct HostDecls {
         {"lua_intrin", (void*)&hostIntrin, IT_W, 4, {IT_W, IT_W, IT_W, IT_W}, false},
         {"lua_forprep_check", (void*)&hostForPrepCheck, IT_VOID, 2, {IT_W, IT_W}, false},
         {"lua_deopt", (void*)&hostDeopt, IT_W, 6, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W}, false},
+        {"lua_stack_overflow", (void*)&hostStackOverflow, IT_VOID, 1, {IT_W}, false},
     };
     return kSpecs[id];
   }
@@ -24291,20 +24460,22 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       return;
     }
 
-    // 4) Emit the SPMD outer loop!
+    // 4) Emit the dual-stream lockstep SPMD outer loop (2*vLanes wide + multi-step early-exit unrolling + sqPhi)!
+    constexpr size_t kStreams = 2;
+    u32 totalLanes = (u32)(kStreams * vLanes);
     Block *slowBB = f->newBlock(nullptr), *inChkBB = f->newBlock(nullptr), *vOutPre = f->newBlock(nullptr),
           *vOutHead = f->newBlock(nullptr), *vInHead = f->newBlock(nullptr), *vInCont = f->newBlock(nullptr),
           *vInExit = f->newBlock(nullptr), *vPostHead = f->newBlock(nullptr), *vOutLatch = f->newBlock(nullptr),
           *vOutDone = f->newBlock(nullptr), *vTail = f->newBlock(nullptr);
 
-    // Guard outer loop bounds: step == 1, exact int start/lim, count >= vLanes
+    // Guard outer loop bounds: step == 1, exact int start/lim, count >= totalLanes
     Inst *sI = nullptr, *lI = nullptr, *okOut = nullptr;
     if (pureSt[pc][iv] && pureSt[pc][iv + 1] && pureSt[pc][iv + 2]) {
       sI = ldI(cur, iv);
       lI = ldI(cur, iv + 1);
       Inst* cnt = B.bin(cur, Op::Add, IT_W, B.bin(cur, Op::Sub, IT_W, lI, sI), B.cW(cur, 1));
       okOut = B.bin(cur, Op::And, IT_W, B.cmp(cur, Op::Eq, ldI(cur, iv + 2), B.cW(cur, 1)),
-                    B.cmp(cur, Op::LeS, B.cW(cur, (i64)vLanes), cnt));
+                    B.cmp(cur, Op::LeS, B.cW(cur, (i64)totalLanes), cnt));
     } else {
       Inst *sF = ldN(cur, iv), *lF = ldN(cur, iv + 1), *stF = ldN(cur, iv + 2);
       auto [si, exS] = B.exactInt(cur, sF);
@@ -24315,31 +24486,56 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
       okOut = B.cmp(cur, Op::FEq, stF, B.cF(cur, 1.0));
       okOut = B.bin(cur, Op::And, IT_W, okOut, exS);
       okOut = B.bin(cur, Op::And, IT_W, okOut, exL);
-      okOut = B.bin(cur, Op::And, IT_W, okOut, B.cmp(cur, Op::LeS, B.cW(cur, (i64)vLanes), cnt));
+      okOut = B.bin(cur, Op::And, IT_W, okOut, B.cmp(cur, Op::LeS, B.cW(cur, (i64)totalLanes), cnt));
     }
     B.condBr(cur, okOut, inChkBB, slowBB, VM_PROB_LIKELY);
 
     // Evaluate iv-independent expressions in [pc + 1, inPrep) as scalars in inChkBB to get inner loop bounds
     std::vector<Inst*> scPre(fn->nregs, nullptr);
+    std::vector<u8> scHasC(fn->nregs, 0);
+    std::vector<double> scCVal(fn->nregs, 0.0);
     auto getSc = [&](u32 r) -> Inst* { return scPre[r] ? scPre[r] : ldN(inChkBB, r); };
     for (size_t k = pc + 1; k < inPrep; k++) {
       const BC& ib = fn->code[k];
       if (ib.op == OP_CLOSE || preDepIv[ib.a] || (ib.op == OP_LOADK && !isNum(fn->consts[ib.b])) ||
           (ib.op == OP_MOVE && info.moveKind[k] != RK_NUM))
         continue;
+      if (ib.op == OP_LOADK) {
+        scHasC[ib.a] = 1;
+        scCVal[ib.a] = asNum(fn->consts[ib.b]);
+      } else if (ib.op == OP_MOVE && scHasC[ib.b]) {
+        scHasC[ib.a] = 1;
+        scCVal[ib.a] = scCVal[ib.b];
+      } else {
+        scHasC[ib.a] = 0;
+      }
       if (Inst* r = emitFPExpr(inChkBB, fn, ib, IT_F64, getSc))
         scPre[ib.a] = r;
     }
+    i64 earlyTrip = 0;
+    if (scHasC[inIv] && scHasC[inIv + 1] && scHasC[inIv + 2] && scCVal[inIv + 2] == 1.0) {
+      i64 s0 = (i64)scCVal[inIv], l0 = (i64)scCVal[inIv + 1];
+      if ((double)s0 == scCVal[inIv] && (double)l0 == scCVal[inIv + 1] && l0 >= s0)
+        earlyTrip = l0 - s0 + 1;
+    }
+    int unrollEarly = 1;
+    if (earlyTrip >= 10 && earlyTrip % 5 == 0)
+      unrollEarly = 5;
+    else if (earlyTrip >= 8 && (earlyTrip & 3) == 0)
+      unrollEarly = 4;
+    else if (earlyTrip >= 4 && (earlyTrip & 1) == 0)
+      unrollEarly = 2;
     Inst *inSI = nullptr, *inLI = nullptr;
     Block* inChk = inChkBB;
     B.guardCountedFor1(inChk, slowBB, getSc(inIv), getSc(inIv + 1), getSc(inIv + 2), false, inSI, inLI);
     B.br(inChk, vOutPre);
 
     // Preheader for vectorized outer loop
-    Inst* escSlot = B.slot(vOutPre, vBytes, vBytes);
+    Inst* escSlot = B.slot(vOutPre, totalLanes * 8, vBytes);
     Inst* vRamp = vmEmitVecRampF64(f, vOutPre, vLanes, TC_FLOAT + 3);
+    Inst* vStreamStep = vmEmitVSplatF64(f, vOutPre, (double)vLanes);
     Inst* vZero = vmEmitVSplatF64(f, vOutPre, 0.0);
-    Inst* outVecLim = B.bin(vOutPre, Op::Sub, IT_W, lI, B.cW(vOutPre, (i64)(vLanes - 1)));
+    Inst* outVecLim = B.bin(vOutPre, Op::Sub, IT_W, lI, B.cW(vOutPre, (i64)(totalLanes - 1)));
     Inst* xIdxS = B.slot(vOutPre);
     Inst* laneIdxS = B.slot(vOutPre);
     B.st(vOutPre, xIdxS, sI, TC_INT + 3);
@@ -24347,68 +24543,152 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
     for (u32 r = 0; r < fn->nregs; r++)
       if (preOutRead[r] || inOutRead[r])
         invSplat[r] = vmEmitVSplatF64(f, vOutPre, ldN(vOutPre, r));
+    std::unordered_map<u64, Inst*> constSplats;
+    auto getConstSplat = [&](double d) -> Inst* {
+      u64 bits = vmF64Bits(d);
+      auto it = constSplats.find(bits);
+      if (it != constSplats.end())
+        return it->second;
+      Inst* v = vmEmitVSplatF64(f, vOutPre, d);
+      constSplats[bits] = v;
+      return v;
+    };
+    // Pre-materialize any numeric constants used in pre-inner or inner loop into vOutPre
+    for (size_t k = pc + 1; k < cmpPc; k++) {
+      const BC& ib = fn->code[k];
+      if (ib.op == OP_LOADK && isNum(fn->consts[ib.b]))
+        getConstSplat(asNum(fn->consts[ib.b]));
+    }
     B.br(vOutPre, vOutHead);
 
-    // vOutHead: compute N-wide pre-inner values for x, x+1, ..., x+vLanes-1
+    // vOutHead: compute 2*vLanes pre-inner values for stream 0 (x..x+vLanes-1) and stream 1 (x+vLanes..x+2*vLanes-1)
     Inst* xI = B.ld(vOutHead, xIdxS, IT_W, TC_INT + 3);
-    Inst* vX = B.bin(vOutHead, Op::FAdd, IT_VF64, vmEmitVSplatF64(f, vOutHead, B.iToF(vOutHead, xI)), vRamp);
-    std::vector<Inst*> vPreReg(fn->nregs, nullptr);
-    auto getVPre = [&](u32 r) -> Inst* { return r == iv ? vX : (vPreReg[r] ? vPreReg[r] : invSplat[r]); };
-    for (size_t k = pc + 1; k < inPrep; k++) {
-      const BC& ib = fn->code[k];
-      if ((ib.op == OP_LOADK && !isNum(fn->consts[ib.b])) || (ib.op == OP_MOVE && info.moveKind[k] != RK_NUM))
-        continue;
-      if (Inst* r = emitFPExpr(vOutHead, fn, ib, IT_VF64, getVPre))
-        vPreReg[ib.a] = r;
+    Inst* vX[kStreams];
+    vX[0] = B.bin(vOutHead, Op::FAdd, IT_VF64, vmEmitVSplatF64(f, vOutHead, B.iToF(vOutHead, xI)), vRamp);
+    vX[1] = B.bin(vOutHead, Op::FAdd, IT_VF64, vX[0], vStreamStep);
+    std::vector<Inst*> vPreReg[kStreams];
+    for (size_t s = 0; s < kStreams; s++) {
+      vPreReg[s].assign(fn->nregs, nullptr);
+      auto getVPre = [&](u32 r) -> Inst* { return r == iv ? vX[s] : (vPreReg[s][r] ? vPreReg[s][r] : invSplat[r]); };
+      for (size_t k = pc + 1; k < inPrep; k++) {
+        const BC& ib = fn->code[k];
+        if ((ib.op == OP_LOADK && !isNum(fn->consts[ib.b])) || (ib.op == OP_MOVE && info.moveKind[k] != RK_NUM))
+          continue;
+        if (ib.op == OP_LOADK)
+          vPreReg[s][ib.a] = getConstSplat(asNum(fn->consts[ib.b]));
+        else if (Inst* r = emitFPExpr(vOutHead, fn, ib, IT_VF64, getVPre))
+          vPreReg[s][ib.a] = r;
+      }
     }
-    B.br(vOutHead, vInHead);
 
-    // vInHead: N-wide lockstep inner loop with early exit via VAll(vEsc)
+    // vInHead: dual-stream lockstep inner loop with multi-step early-exit unrolling + cross-iteration sqPhi reuse
     Inst* kPhi = f->emitEnd(vInHead, Op::Phi, IT_W);
-    Inst* vEscPhi = f->emitEnd(vInHead, Op::Phi, IT_VF64);
-    std::vector<Inst*> vCarPhi(carried.size());
-    for (size_t m = 0; m < carried.size(); m++)
-      vCarPhi[m] = f->emitEnd(vInHead, Op::Phi, IT_VF64);
-
-    std::vector<Inst*> vInReg(fn->nregs, nullptr);
-    for (size_t m = 0; m < carried.size(); m++)
-      vInReg[carried[m]] = vCarPhi[m];
-    auto getVIn = [&](u32 r) -> Inst* {
-      if (r == iv)
-        return vX;
-      if (vInReg[r])
-        return vInReg[r];
-      return vPreReg[r] ? vPreReg[r] : invSplat[r];
-    };
-    for (size_t k = inPrep + 1; k < cmpPc; k++) {
-      const BC& ib = fn->code[k];
-      if (Inst* r = emitFPExpr(vInHead, fn, ib, IT_VF64, getVIn))
-        vInReg[ib.a] = r;
+    Inst* vEscPhi[kStreams];
+    std::vector<Inst*> vCarPhi[kStreams];
+    for (size_t s = 0; s < kStreams; s++) {
+      vEscPhi[s] = f->emitEnd(vInHead, Op::Phi, IT_VF64);
+      vCarPhi[s].resize(carried.size());
+      for (size_t m = 0; m < carried.size(); m++)
+        vCarPhi[s][m] = f->emitEnd(vInHead, Op::Phi, IT_VF64);
     }
+
     const BC& cbc = fn->code[cmpPc];
     Op cmpOp = cbc.op == OP_EQ ? Op::FEq : cbc.op == OP_NE ? Op::FNe
                                        : cbc.op == OP_LT   ? Op::FLt
                                                            : Op::FLe;
-    Inst* vCond = B.bin(vInHead, cmpOp, IT_VF64, getVIn(cbc.b), getVIn((u32)cbc.c));
-    if (fn->code[brPc].op == OP_JMPT)
-      vCond = B.un(vInHead, Op::Not, IT_VF64, vCond);
-    Inst* vEscNext = B.bin(vInHead, Op::Or, IT_VF64, vEscPhi, vCond);
-    Inst* allEsc = B.un(vInHead, Op::VAll, IT_W, vEscNext);
+    Inst* curEsc[kStreams] = {vEscPhi[0], vEscPhi[1]};
+    std::vector<Inst*> curCar[kStreams] = {vCarPhi[0], vCarPhi[1]};
+    std::unordered_map<Inst*, Inst*> sqOf;
+    for (int step = 0; step < unrollEarly; step++) {
+      for (size_t s = 0; s < kStreams; s++) {
+        std::vector<Inst*> vInReg(fn->nregs, nullptr);
+        for (size_t m = 0; m < carried.size(); m++)
+          vInReg[carried[m]] = curCar[s][m];
+        auto getVIn = [&](u32 r) -> Inst* {
+          if (r == iv)
+            return vX[s];
+          if (vInReg[r])
+            return vInReg[r];
+          return vPreReg[s][r] ? vPreReg[s][r] : invSplat[r];
+        };
+        for (size_t k = inPrep + 1; k < cmpPc; k++) {
+          const BC& ib = fn->code[k];
+          if (ib.op == OP_LOADK) {
+            vInReg[ib.a] = getConstSplat(asNum(fn->consts[ib.b]));
+          } else if (ib.op == OP_MUL) {
+            Inst *lhs = getVIn(ib.b), *rhs = getVIn((u32)ib.c);
+            if (lhs == rhs) {
+              auto it = sqOf.find(lhs);
+              if (it != sqOf.end()) {
+                vInReg[ib.a] = it->second;
+              } else {
+                Inst* sq = B.bin(vInHead, Op::FMul, IT_VF64, lhs, rhs);
+                sqOf[lhs] = sq;
+                vInReg[ib.a] = sq;
+              }
+            } else {
+              vInReg[ib.a] = B.bin(vInHead, Op::FMul, IT_VF64, lhs, rhs);
+            }
+          } else if (Inst* r = emitFPExpr(vInHead, fn, ib, IT_VF64, getVIn)) {
+            vInReg[ib.a] = r;
+          }
+        }
+        Inst* vCond = B.bin(vInHead, cmpOp, IT_VF64, getVIn(cbc.b), getVIn((u32)cbc.c));
+        if (fn->code[brPc].op == OP_JMPT)
+          vCond = B.un(vInHead, Op::Not, IT_VF64, vCond);
+        curEsc[s] = B.bin(vInHead, Op::Or, IT_VF64, curEsc[s], vCond);
+        for (size_t m = 0; m < carried.size(); m++)
+          curCar[s][m] = vInReg[carried[m]];
+      }
+    }
+
+    // Cross-iteration square reuse: carry `x*x` in a vInHead Phi when both entry `vCarPhi` and exit `curCar` are squared
+    for (size_t s = 0; s < kStreams; s++) {
+      for (size_t m = 0; m < carried.size(); m++) {
+        if (vCarPhi[s][m] == curCar[s][m])
+          continue;
+        auto itE = sqOf.find(vCarPhi[s][m]);
+        auto itX = sqOf.find(curCar[s][m]);
+        if (itE != sqOf.end() && itX != sqOf.end() && itE->second != itX->second) {
+          Inst* sqInit = B.bin(vOutHead, Op::FMul, IT_VF64, vPreReg[s][carried[m]], vPreReg[s][carried[m]]);
+          Inst* sqPhi = f->A.make<Inst>();
+          sqPhi->op = Op::Phi;
+          sqPhi->ty = IT_VF64;
+          sqPhi->id = f->nextId++;
+          sqPhi->bb = vInHead;
+          addArg(sqPhi, sqInit);
+          addArg(sqPhi, itX->second);
+          vInHead->insts.push(nullptr);
+          for (u32 idx = vInHead->insts.n - 1; idx > 0; idx--)
+            vInHead->insts[idx] = vInHead->insts[idx - 1];
+          vInHead->insts[0] = sqPhi;
+          replaceAllUses(itE->second, sqPhi);
+          killInst(itE->second);
+        }
+      }
+    }
+    B.br(vOutHead, vInHead);
+
+    Inst* bothEsc = B.bin(vInHead, Op::And, IT_VF64, curEsc[0], curEsc[1]);
+    Inst* allEsc = B.un(vInHead, Op::VAll, IT_W, bothEsc);
     B.condBr(vInHead, allEsc, vInExit, vInCont, 200);
 
-    Inst* kNext = B.bin(vInCont, Op::Add, IT_W, kPhi, B.cW(vInCont, 1));
+    Inst* kNext = B.bin(vInCont, Op::Add, IT_W, kPhi, B.cW(vInCont, (i64)unrollEarly));
     B.condBr(vInCont, B.cmp(vInCont, Op::LeS, kNext, inLI), vInHead, vInExit, VM_PROB_LOOP);
     addArg(kPhi, inSI);
     addArg(kPhi, kNext);
-    addArg(vEscPhi, vZero);
-    addArg(vEscPhi, vEscNext);
-    for (size_t m = 0; m < carried.size(); m++) {
-      addArg(vCarPhi[m], vPreReg[carried[m]]);
-      addArg(vCarPhi[m], vInReg[carried[m]]);
+    for (size_t s = 0; s < kStreams; s++) {
+      addArg(vEscPhi[s], vZero);
+      addArg(vEscPhi[s], curEsc[s]);
+      for (size_t m = 0; m < carried.size(); m++) {
+        addArg(vCarPhi[s][m], vPreReg[s][carried[m]]);
+        addArg(vCarPhi[s][m], curCar[s][m]);
+      }
     }
 
-    // vInExit: store escape mask vector once and run scalar post-inner body for lane = 0..vLanes-1
-    vmEmitVStore(f, vInExit, escSlot, vEscNext, vLanes, TC_INT + 3);
+    // vInExit: store escape mask vectors and run scalar post-inner body for lane = 0..totalLanes-1
+    vmEmitVStore(f, vInExit, escSlot, curEsc[0], vLanes, TC_INT + 3);
+    vmEmitVStore(f, vInExit, B.bin(vInExit, Op::Add, IT_W, escSlot, B.cW(vInExit, (i64)vBytes)), curEsc[1], vLanes, TC_INT + 3);
     B.st(vInExit, laneIdxS, B.cW(vInExit, 0), TC_INT + 3);
     B.br(vInExit, vPostHead);
 
@@ -24448,9 +24728,9 @@ static void emitNumericFunc(VM& vm, IRFunc* f, LuaProto* fn, LuaClosure* cl, con
         B.br(b, pLatch);
     Inst* laneNext = B.bin(pLatch, Op::Add, IT_W, laneI, B.cW(pLatch, 1));
     B.st(pLatch, laneIdxS, laneNext, TC_INT + 3);
-    B.condBr(pLatch, B.cmp(pLatch, Op::LtS, laneNext, B.cW(pLatch, (i64)vLanes)), vPostHead, vOutLatch, VM_PROB_LOOP);
+    B.condBr(pLatch, B.cmp(pLatch, Op::LtS, laneNext, B.cW(pLatch, (i64)totalLanes)), vPostHead, vOutLatch, VM_PROB_LOOP);
 
-    Inst* xNext = B.bin(vOutLatch, Op::Add, IT_W, xI, B.cW(vOutLatch, (i64)vLanes));
+    Inst* xNext = B.bin(vOutLatch, Op::Add, IT_W, xI, B.cW(vOutLatch, (i64)totalLanes));
     B.st(vOutLatch, xIdxS, xNext, TC_INT + 3);
     B.condBr(vOutLatch, B.cmp(vOutLatch, Op::LeS, xNext, outVecLim), vOutHead, vOutDone, VM_PROB_LOOP);
 
@@ -25910,7 +26190,8 @@ static void emitNumericWrapperGuards(VM& vm, IRBuilder& B, Block*& cur, Block* f
   }
 }
 
-static void peelSelfCalls(IRFunc* f);
+static void peelSelfCalls(IRFunc* f, int maxLevels = 1);
+static void guardRecDepth(IRModule& M, IRFunc* f, VM& vm, HostDecls& H, const std::unordered_set<u32>& batchIdxs);
 
 static std::unordered_map<LuaProto*, u32> emitNumericBatch(
     VM& vm, IRModule& M, LuaProto* root, LuaClosure* rootCl,
@@ -25943,12 +26224,16 @@ static std::unordered_map<LuaProto*, u32> emitNumericBatch(
       nf->inlineHint = true;
     numIdx[fn] = nf->index;
   }
+  std::unordered_set<u32> numBatchIdxs;
+  for (LuaProto* fn : batch)
+    numBatchIdxs.insert(numIdx[fn]);
   for (LuaProto* fn : batch) {
     LuaClosure* fcl = protoCl.count(fn) ? protoCl[fn] : fn->singleClosure;
     emitNumericFunc(vm, M.funcs[numIdx[fn]], fn, fcl, allInfo.at(fn), allCalls.at(fn), allInfo, numIdx, H,
                     fn == root ? rootOsrHeadPc : -1);
     if (!fn->hasLoops && !fn->isVararg && fn->code.size() <= 40 && !(fn == root && rootOsrHeadPc >= 0))
-      peelSelfCalls(M.funcs[numIdx[fn]]);
+      peelSelfCalls(M.funcs[numIdx[fn]], fn->code.size() <= 24 ? 2 : 1);
+    guardRecDepth(M, M.funcs[numIdx[fn]], vm, H, numBatchIdxs);
   }
   return numIdx;
 }
@@ -30140,8 +30425,8 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity, bo
       emitRetVal(bb, B.cW(bb, (i64)TAG_NIL));
 }
 
-// Generic 1-level self-recursion peeling for small tree-recursive JIT functions (e.g. binarytrees, fib).
-[[gnu::noinline]] static void peelSelfCalls(IRFunc* f) {
+// Generic 1-or-2-level self-recursion peeling for small tree-recursive JIT functions (e.g. binarytrees, fib).
+[[gnu::noinline]] static void peelSelfCalls(IRFunc* f, int maxLevels) {
   struct OrigInst {
     Inst* i;
     Op op;
@@ -30200,115 +30485,222 @@ static void emitGeneralFunc(VM& vm, IRFunc* f, LuaProto* fn, bool fixedArity, bo
   for (u32 si = 0; si < origSlots; si++)
     slotSnap.push_back(f->slots[si]);
 
-  for (Inst* c : selfCalls) {
+  std::vector<Inst*> workCalls = std::move(selfCalls);
+  for (int lv = 0; lv < maxLevels && !workCalls.empty(); lv++) {
+    if (lv > 0 && f->blocks.n + workCalls.size() * origBlocks.size() > 160)
+      break;
+    std::vector<Inst*> nextCalls;
+    for (Inst* c : workCalls) {
+      Block* cb = c->bb;
+      u32 pos = 0;
+      while (pos < cb->insts.n && cb->insts[pos] != c)
+        pos++;
+      if (pos >= cb->insts.n)
+        continue;
+      Block* after = f->newBlock(nullptr);
+      for (u32 k = pos + 1; k < cb->insts.n; k++) {
+        Inst* mv = cb->insts[k];
+        mv->bb = after;
+        after->insts.push(mv);
+      }
+      cb->insts.n = pos;
+      for (u32 si = 0; si < cb->succs.n; si++) {
+        Block* s = cb->succs[si];
+        after->succs.push(s);
+        for (u32 pi = 0; pi < s->preds.n; pi++)
+          if (s->preds[pi] == cb)
+            s->preds[pi] = after;
+      }
+      cb->succs.clear();
+
+      u32 slotBase = f->slots.n;
+      for (const Slot& sl : slotSnap)
+        f->slots.push(sl);
+
+      std::vector<Block*> clB(origBlocks.size());
+      for (size_t bi = 0; bi < origBlocks.size(); bi++)
+        clB[bi] = f->newBlock(nullptr);
+      std::unordered_map<Inst*, Inst*> iMap;
+      for (size_t bi = 0; bi < origBlocks.size(); bi++) {
+        for (const OrigInst& oi : origInsts[bi]) {
+          if (oi.op == Op::Arg) {
+            iMap[oi.i] = c->args[(u32)oi.imm];
+            continue;
+          }
+          if (oi.op == Op::Ret || oi.op == Op::Br || oi.op == Op::CondBr)
+            continue;
+          Inst* ni = f->emitEnd(clB[bi], oi.op, oi.ty, oi.loc);
+          ni->size = oi.size;
+          ni->sign = oi.sign;
+          ni->vol = oi.vol;
+          ni->ptr = oi.ptr;
+          ni->tc = oi.tc;
+          ni->imm = (oi.op == Op::Slot) ? (oi.imm + (i64)slotBase) : oi.imm;
+          ni->aux = oi.aux;
+          iMap[oi.i] = ni;
+          if (oi.op == Op::Call && (u32)oi.imm == f->index)
+            nextCalls.push_back(ni);
+        }
+      }
+      std::vector<Inst*> retVals;
+      for (size_t bi = 0; bi < origBlocks.size(); bi++) {
+        for (const OrigInst& oi : origInsts[bi]) {
+          if (oi.op == Op::Arg || oi.op == Op::Phi)
+            continue;
+          if (oi.op == Op::Br) {
+            irEmitBr(f, clB[bi], clB[bIdx[oi.tgt[0]]], oi.loc);
+          } else if (oi.op == Op::CondBr) {
+            Inst* br = irEmitCondBr(f, clB[bi], iMap[oi.args[0]], clB[bIdx[oi.tgt[0]]], clB[bIdx[oi.tgt[1]]], oi.loc);
+            br->aux = oi.aux;
+          } else if (oi.op == Op::Ret) {
+            irEmitBr(f, clB[bi], after, oi.loc);
+            if (f->retVal && !oi.args.empty())
+              retVals.push_back(iMap[oi.args[0]]);
+          } else {
+            Inst* ni = iMap[oi.i];
+            for (Inst* oa : oi.args)
+              addArg(ni, iMap[oa]);
+          }
+        }
+      }
+      for (size_t bi = 0; bi < origBlocks.size(); bi++) {
+        const auto& ops = origPreds[bi];
+        for (const OrigInst& oi : origInsts[bi]) {
+          if (oi.op != Op::Phi)
+            break;
+          Inst* np = iMap[oi.i];
+          for (u32 pi = 0; pi < clB[bi]->preds.n; pi++) {
+            Block* cp = clB[bi]->preds[pi];
+            u32 srcIdx = 0;
+            for (size_t k = 0; k < ops.size(); k++)
+              if (clB[bIdx[ops[k]]] == cp) {
+                srcIdx = (u32)k;
+                break;
+              }
+            addArg(np, iMap[oi.args[srcIdx]]);
+          }
+        }
+      }
+      irEmitBr(f, cb, clB[0], IRFunc::zeroLoc);
+      if (f->retVal && !retVals.empty()) {
+        Inst* res = retVals[0];
+        if (retVals.size() > 1) {
+          Inst* phi = f->A.make<Inst>();
+          phi->op = Op::Phi;
+          phi->ty = c->ty;
+          phi->id = f->nextId++;
+          phi->bb = after;
+          for (Inst* rv : retVals)
+            addArg(phi, rv);
+          after->insts.push(nullptr);
+          for (u32 k = after->insts.n - 1; k > 0; k--)
+            after->insts[k] = after->insts[k - 1];
+          after->insts[0] = phi;
+          res = phi;
+        }
+        replaceAllUses(c, res);
+      }
+      killInst(c);
+    }
+    workCalls = std::move(nextCalls);
+  }
+}
+
+// Post-peeling native recursion depth guard (only around remaining non-tail cyclic Op::Call sites; 0 cost on leaves!).
+[[gnu::noinline]] static void guardRecDepth(IRModule& M, IRFunc* f, VM& vm, HostDecls& H, const std::unordered_set<u32>& batchIdxs) {
+  if (f->blocks.n == 0 || f->blocks[0]->preds.n != 0)
+    return;
+  auto canReachSelf = [&](u32 startIdx) -> bool {
+    if (startIdx == f->index)
+      return true;
+    std::unordered_set<u32> vis = {startIdx};
+    std::vector<u32> work = {startIdx};
+    while (!work.empty()) {
+      u32 curIdx = work.back();
+      work.pop_back();
+      if (curIdx >= M.funcs.n)
+        continue;
+      IRFunc* cf = M.funcs[curIdx];
+      for (u32 bi = 0; bi < cf->blocks.n; bi++) {
+        Block* b = cf->blocks[bi];
+        for (u32 ii = 0; ii < b->insts.n; ii++) {
+          Inst* i = b->insts[ii];
+          if (i->dead || i->op != Op::Call)
+            continue;
+          u32 nt = (u32)i->imm;
+          if (nt == f->index)
+            return true;
+          if (batchIdxs.count(nt) && vis.insert(nt).second)
+            work.push_back(nt);
+        }
+      }
+    }
+    return false;
+  };
+  std::vector<Inst*> recCalls;
+  for (u32 bi = 0; bi < f->blocks.n; bi++) {
+    Block* b = f->blocks[bi];
+    for (u32 ii = 0; ii < b->insts.n; ii++) {
+      Inst* i = b->insts[ii];
+      if (i->dead || i->op != Op::Call)
+        continue;
+      u32 tgt = (u32)i->imm;
+      if (tgt != f->index && !batchIdxs.count(tgt))
+        continue;
+      bool isTail = (ii + 1 < b->insts.n && b->insts[ii + 1]->op == Op::Ret &&
+                     b->insts[ii + 1]->args.n == 1 && b->insts[ii + 1]->args[0] == i);
+      if (!isTail && canReachSelf(tgt))
+        recCalls.push_back(i);
+    }
+  }
+  if (recCalls.empty())
+    return;
+  Block* b0 = f->blocks[0];
+  Inst* vmArg = nullptr;
+  for (u32 k = 0; k < b0->insts.n && b0->insts[k]->op == Op::Arg; k++)
+    if (b0->insts[k]->imm == 0)
+      vmArg = b0->insts[k];
+  if (!vmArg)
+    return;
+  IRBuilder B{f};
+  Block* ovfB = f->newBlock(nullptr);
+  H.call(B, ovfB, HID_STACK_OVERFLOW, {vmArg});
+  B.ret(ovfB, f->retTy == IT_F64 ? B.cF(ovfB, 0.0) : B.cW(ovfB, (i64)TAG_NIL));
+
+  for (Inst* c : recCalls) {
     Block* cb = c->bb;
     u32 pos = 0;
     while (pos < cb->insts.n && cb->insts[pos] != c)
       pos++;
     if (pos >= cb->insts.n)
       continue;
-    Block* after = f->newBlock(nullptr);
-    for (u32 k = pos + 1; k < cb->insts.n; k++) {
-      Inst* mv = cb->insts[k];
-      mv->bb = after;
-      after->insts.push(mv);
-    }
+    Block* contB = f->newBlock(nullptr);
+    std::vector<Inst*> tail;
+    tail.reserve(cb->insts.n - pos - 1);
+    for (u32 k = pos + 1; k < cb->insts.n; k++)
+      tail.push_back(cb->insts[k]);
     cb->insts.n = pos;
     for (u32 si = 0; si < cb->succs.n; si++) {
       Block* s = cb->succs[si];
-      after->succs.push(s);
+      contB->succs.push(s);
       for (u32 pi = 0; pi < s->preds.n; pi++)
         if (s->preds[pi] == cb)
-          s->preds[pi] = after;
+          s->preds[pi] = contB;
     }
     cb->succs.clear();
 
-    u32 slotBase = f->slots.n;
-    for (const Slot& sl : slotSnap)
-      f->slots.push(sl);
+    Inst* d = B.ldPtr(cb, &vm.callDepth, TC_VM_STATE, 4);
+    B.condBr(cb, B.cmp(cb, Op::LtU, d, B.cW(cb, 800)), contB, ovfB, VM_PROB_LIKELY);
 
-    std::vector<Block*> clB(origBlocks.size());
-    for (size_t bi = 0; bi < origBlocks.size(); bi++)
-      clB[bi] = f->newBlock(nullptr);
-    std::unordered_map<Inst*, Inst*> iMap;
-    for (size_t bi = 0; bi < origBlocks.size(); bi++) {
-      for (const OrigInst& oi : origInsts[bi]) {
-        if (oi.op == Op::Arg) {
-          iMap[oi.i] = c->args[(u32)oi.imm];
-          continue;
-        }
-        if (oi.op == Op::Ret || oi.op == Op::Br || oi.op == Op::CondBr)
-          continue;
-        Inst* ni = f->emitEnd(clB[bi], oi.op, oi.ty, oi.loc);
-        ni->size = oi.size;
-        ni->sign = oi.sign;
-        ni->vol = oi.vol;
-        ni->ptr = oi.ptr;
-        ni->tc = oi.tc;
-        ni->imm = (oi.op == Op::Slot) ? (oi.imm + (i64)slotBase) : oi.imm;
-        ni->aux = oi.aux;
-        iMap[oi.i] = ni;
-      }
+    B.stPtr(contB, &vm.callDepth, B.bin(contB, Op::Add, IT_W, d, B.cW(contB, 1)), TC_VM_STATE, 4);
+    c->bb = contB;
+    contB->insts.push(c);
+    Inst* d2 = B.ldPtr(contB, &vm.callDepth, TC_VM_STATE, 4);
+    B.stPtr(contB, &vm.callDepth, B.bin(contB, Op::Sub, IT_W, d2, B.cW(contB, 1)), TC_VM_STATE, 4);
+    for (Inst* mv : tail) {
+      mv->bb = contB;
+      contB->insts.push(mv);
     }
-    std::vector<Inst*> retVals;
-    for (size_t bi = 0; bi < origBlocks.size(); bi++) {
-      for (const OrigInst& oi : origInsts[bi]) {
-        if (oi.op == Op::Arg || oi.op == Op::Phi)
-          continue;
-        if (oi.op == Op::Br) {
-          irEmitBr(f, clB[bi], clB[bIdx[oi.tgt[0]]], oi.loc);
-        } else if (oi.op == Op::CondBr) {
-          Inst* br = irEmitCondBr(f, clB[bi], iMap[oi.args[0]], clB[bIdx[oi.tgt[0]]], clB[bIdx[oi.tgt[1]]], oi.loc);
-          br->aux = oi.aux;
-        } else if (oi.op == Op::Ret) {
-          irEmitBr(f, clB[bi], after, oi.loc);
-          if (f->retVal && !oi.args.empty())
-            retVals.push_back(iMap[oi.args[0]]);
-        } else {
-          Inst* ni = iMap[oi.i];
-          for (Inst* oa : oi.args)
-            addArg(ni, iMap[oa]);
-        }
-      }
-    }
-    for (size_t bi = 0; bi < origBlocks.size(); bi++) {
-      const auto& ops = origPreds[bi];
-      for (const OrigInst& oi : origInsts[bi]) {
-        if (oi.op != Op::Phi)
-          break;
-        Inst* np = iMap[oi.i];
-        for (u32 pi = 0; pi < clB[bi]->preds.n; pi++) {
-          Block* cp = clB[bi]->preds[pi];
-          u32 srcIdx = 0;
-          for (size_t k = 0; k < ops.size(); k++)
-            if (clB[bIdx[ops[k]]] == cp) {
-              srcIdx = (u32)k;
-              break;
-            }
-          addArg(np, iMap[oi.args[srcIdx]]);
-        }
-      }
-    }
-    irEmitBr(f, cb, clB[0], IRFunc::zeroLoc);
-    if (f->retVal && !retVals.empty()) {
-      Inst* res = retVals[0];
-      if (retVals.size() > 1) {
-        Inst* phi = f->A.make<Inst>();
-        phi->op = Op::Phi;
-        phi->ty = c->ty;
-        phi->id = f->nextId++;
-        phi->bb = after;
-        for (Inst* rv : retVals)
-          addArg(phi, rv);
-        after->insts.push(nullptr);
-        for (u32 k = after->insts.n - 1; k > 0; k--)
-          after->insts[k] = after->insts[k - 1];
-        after->insts[0] = phi;
-        res = phi;
-      }
-      replaceAllUses(c, res);
-    }
-    killInst(c);
   }
 }
 
@@ -31162,6 +31554,9 @@ JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
         }
       }
     }
+    std::unordered_set<u32> genBatchIdxs;
+    for (LuaProto* fn : batch)
+      genBatchIdxs.insert(batchMap[fn].fastIdx);
     for (size_t i = 0; i < batch.size(); i++) {
       LuaProto* fn = batch[i];
       if (i > 0)
@@ -31172,7 +31567,8 @@ JitEntryFn VM::jitCompile(LuaProto* root, i32 osrHeadPc) {
         peelHotLoop(M.funcs[be.fastIdx]);
       if (be.fixedArity && !be.hasOsrParam && !be.hasOutRet && !be.hasOutDeopt && !fn->hasLoops && !fn->isVararg &&
           !fn->hasTBC && !fn->capturesOwnLocals && fn->code.size() <= 40)
-        peelSelfCalls(M.funcs[be.fastIdx]);
+        peelSelfCalls(M.funcs[be.fastIdx], (!be.fastCanGC && fn->code.size() <= 24) ? 2 : 1);
+      guardRecDepth(M, M.funcs[be.fastIdx], *this, H, genBatchIdxs);
       if (i == 0 || !be.fixedArity) {
         if (!fn->capturesOwnLocals) {
           std::string en = "lua_e_" + std::to_string(i);
@@ -34727,6 +35123,287 @@ function core6_test()
 end
 )lua",
        "return core6_test()"},
+      {"lua-core7",
+       R"lua(
+local ffi = require("ffi")
+
+function core7_test()
+  local score = 0
+
+  -- 1. Lexer / Parser / Grammar edge cases
+  do
+    -- Long bracket strings: strip immediate \r\n, \n\r, \n, \r & normalize internal newlines to \n
+    assert(load("return [[\r\nhello\r\nworld\rfoo\n\rbar]]")() == "hello\nworld\nfoo\nbar")
+    assert(load("return [==[\n\ra\rb\r\nc\n\rd]==]")() == "a\nb\nc\nd")
+    assert(load("return [[\rfirst]]")() == "first")
+    assert(load("return [[\nsecond]]")() == "second")
+    assert(load("--[==[\r\nlong\rcomment\n\r]==]\nreturn 7")() == 7)
+    local f1, e1 = load("return [[unterminated")
+    assert(not f1 and string.find(e1, "unfinished", 1, true) ~= nil)
+    local f2, e2 = load("--[=[unterminated")
+    assert(not f2 and string.find(e2, "unfinished", 1, true) ~= nil)
+
+    -- Short string escapes: \z, \u{XXXX}, decimal \ddd, \xXX, line continuations
+    assert(load('return "ab\\z   \t\r\n  cd"')() == "abcd")
+    assert(load('return "\\u{41}\\u{03B1}\\u{1F600}\\u{00000042}"')() == "A\xCE\xB1\xF0\x9F\x98\x80B")
+    assert(load('return "\\u{10FFFF}"')() == "\xF4\x8F\xBF\xBF")
+    assert(not load('return "\\u{}"'))
+    assert(not load('return "\\u{80000000}"'))
+    assert(load('return "\\0\\65\\255"')() == "\0A\255")
+    assert(not load('return "\\256"'))
+    assert(not load('return "\\999"'))
+    assert(load('return "\\x00\\x41\\xff"')() == "\0A\255")
+    assert(not load('return "\\x4"'))
+    assert(not load('return "\\xGG"'))
+    assert(load('return "a\\\r\nb\\\n\rc"')() == "a\nb\nc")
+    assert(not load('return "unterminated'))
+    assert(not load('return "line\nbreak"'))
+
+    -- Multiple assignment LHS evaluation order (both cold & hot JIT loops)
+    local function testMultiAssign(n)
+      local acc = 0
+      for k = 1, n do
+        local i = 1
+        local a = {}
+        a[i], i = 10 + k, 2
+        assert(a[1] == 10 + k and a[2] == nil and i == 2)
+        local j = 1
+        local b = {}
+        j, b[j] = 2, 20 + k
+        assert(b[1] == 20 + k and b[2] == nil and j == 2)
+        local t = { x = 1 }
+        local old = t
+        t.x, t = 30 + k, {}
+        assert(old.x == 30 + k and t.x == nil)
+        local p = { 1, 2 }
+        local q = p
+        p[1], p = 40 + k, {}
+        assert(q[1] == 40 + k and p[1] == nil)
+        local sw = { k, k + 1 }
+        sw[1], sw[2] = sw[2], sw[1]
+        assert(sw[1] == k + 1 and sw[2] == k)
+        acc = acc + a[1] + b[1]
+      end
+      return acc
+    end
+    local msum = 0
+    for rep = 1, 15 do msum = testMultiAssign(10) end
+    assert(msum == 410)
+
+    -- goto jumping into scope of local rejected; void-end label allowed
+    assert(not load("goto L; local x = 1; ::L:: return x"))
+    assert(not load("do goto L end; local x = 1; ::L:: return x"))
+    assert(not load("repeat goto L; local x = 1; ::L:: until x == 1"))
+    assert(load("local r = 0; do goto L; local x = 9; ::L:: ; end; return r")() == 0)
+
+    -- vararg ... rejected in non-vararg nested function, allowed in vararg function
+    assert(not load("return function() return ... end"))
+    assert(not load("return function(...) return function() return ... end end"))
+    local vf = load("return function(...) local a, b = ...; return a + b end")()
+    assert(vf(12, 30) == 42)
+    score = score + 100
+  end
+
+  -- 2. Table #t, table.insert/remove/move, and next() edge cases
+  do
+    local t = { 10, 20, 30 }
+    local ok1, e1 = pcall(table.insert, t, 0, 99)
+    local ok2, e2 = pcall(table.insert, t, 5, 99)
+    local ok3, e3 = pcall(table.insert, t, 1, 2, 3)
+    assert(not ok1 and string.find(e1, "position out of bounds", 1, true) ~= nil)
+    assert(not ok2 and string.find(e2, "position out of bounds", 1, true) ~= nil)
+    assert(not ok3)
+    table.insert(t, 4, 40)
+    assert(#t == 4 and t[4] == 40)
+
+    local rk1, re1 = pcall(table.remove, t, 0)
+    local rk2, re2 = pcall(table.remove, t, 6)
+    local rk3, re3 = pcall(table.remove, {}, -1)
+    assert(not rk1 and string.find(re1, "position out of bounds", 1, true) ~= nil)
+    assert(not rk2 and string.find(re2, "position out of bounds", 1, true) ~= nil)
+    assert(not rk3 and string.find(re3, "position out of bounds", 1, true) ~= nil)
+    assert(table.remove(t, 5) == nil and table.remove({}, 1) == nil and table.remove({}) == nil)
+    assert(table.remove(t, 2) == 20 and #t == 3 and t[2] == 30)
+
+    -- table.move overlapping forward (f < t <= e), overlapping backward (t < f), and cross-table
+    local mv = { 1, 2, 3, 4, 5 }
+    table.move(mv, 1, 3, 2)
+    assert(mv[1] == 1 and mv[2] == 1 and mv[3] == 2 and mv[4] == 3 and mv[5] == 5)
+    local mv2 = { 10, 20, 30, 40, 50 }
+    table.move(mv2, 3, 5, 1)
+    assert(mv2[1] == 30 and mv2[2] == 40 and mv2[3] == 50 and mv2[4] == 40 and mv2[5] == 50)
+    local dst = {}
+    assert(table.move(mv2, 1, 3, 2, dst) == dst and dst[2] == 30 and dst[3] == 40 and dst[4] == 50)
+
+    -- next(t, invalidKey) raises "invalid key to 'next'"
+    local nt = { a = 1, [1] = 10, [2] = 20 }
+    local nk1, ne1 = pcall(next, nt, "no_such_key")
+    local nk2, ne2 = pcall(next, nt, 999)
+    local nk3, ne3 = pcall(next, nt, 0 / 0)
+    local nk4, ne4 = pcall(next, nt, {})
+    assert(not nk1 and string.find(ne1, "invalid key to 'next'", 1, true) ~= nil)
+    assert(not nk2 and string.find(ne2, "invalid key to 'next'", 1, true) ~= nil)
+    assert(not nk3 and string.find(ne3, "invalid key to 'next'", 1, true) ~= nil)
+    assert(not nk4 and string.find(ne4, "invalid key to 'next'", 1, true) ~= nil)
+    score = score + 100
+  end
+
+  -- 3. 100,000-deep mutual tail recursion (main + coroutine), xpcall recursion cap, GC ephemerons
+  do
+    local even, odd
+    function even(n)
+      if n <= 0 then return 1 end
+      return odd(n - 1)
+    end
+    function odd(n)
+      if n <= 0 then return 0 end
+      return even(n - 1)
+    end
+    assert(even(100000) == 1 and odd(100001) == 1 and odd(100000) == 0)
+
+    local coTail = coroutine.create(function() return even(100000) end)
+    local tcOk, tcRes = coroutine.resume(coTail)
+    assert(tcOk and tcRes == 1)
+
+    -- xpcall error handler throwing recursively / overflowing stack terminates cleanly
+    local xok1, xerr1 = xpcall(function() error("e0") end, function() error("e1") end)
+    assert(xok1 == false and xerr1 == "error in error handling")
+    local function hInf(e) return xpcall(function() error("loop") end, hInf) end
+    local xok2, xerr2 = xpcall(function() error("loop") end, hInf)
+    assert(xok2 == false and xerr2 == false)
+    local function hStack(e) return 1 + hStack(e) end
+    local xok3, xerr3 = xpcall(function() error("ovf") end, hStack)
+    assert(xok3 == false and xerr3 == "error in error handling")
+
+    -- GC ephemeron weak-key cycles: self-referential key->val->key cycle collected!
+    local wk = setmetatable({}, { __mode = "k" })
+    local liveK = { id = "live" }
+    wk[liveK] = { back = liveK, v = 77 }
+    do
+      local deadK = { id = "dead" }
+      wk[deadK] = { back = deadK }
+      local c1, c2 = { id = "c1" }, { id = "c2" }
+      wk[c1] = c2
+      wk[c2] = { back = c1 }
+    end
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local liveCnt = 0
+    for k, v in pairs(wk) do
+      liveCnt = liveCnt + 1
+      assert(k == liveK and v.v == 77)
+    end
+    assert(liveCnt == 1)
+    score = score + 100
+  end
+
+  -- 4. io.open mode validation & file:read("n") hex/float/nan-reject
+  do
+    for _, bad in ipairs({ "", "x", "rb+", "rw", "r++", "ab+", "z" }) do
+      local ok, err = pcall(io.open, "/dev/null", bad)
+      assert(not ok and string.find(err, "invalid mode", 1, true) ~= nil)
+    end
+    local fnull = assert(io.open("/dev/null", "rb"))
+    assert(fnull:close())
+
+    local tf = assert(io.tmpfile())
+    tf:write("  0xff -0X10 0x1.8p+2 1.25e2 -3.5 123abc nan inf\n")
+    tf:seek("set", 0)
+    assert(tf:read("n") == 255)
+    assert(tf:read("n") == -16)
+    assert(tf:read("n") == 6.0)
+    assert(tf:read("n") == 125.0)
+    assert(tf:read("n") == -3.5)
+    assert(tf:read("n") == 123)
+    assert(tf:read(3) == "abc")
+    assert(tf:read("n") == nil)
+    assert(tf:read("*l") == "nan inf")
+    tf:close()
+    score = score + 100
+  end
+
+  -- 5. string.pack/unpack/packsize: i[1..16]/I[1..16], s overflow, Xop align, = native endian
+  do
+    local p1 = string.pack("<i1>i3<I5>i12<I16=i4", -120, -100000, 0x123456789A, -9876543210, 1234567890123, -42)
+    assert(#p1 == 1 + 3 + 5 + 12 + 16 + 4)
+    local v1, v2, v3, v4, v5, v6, nxt = string.unpack("<i1>i3<I5>i12<I16=i4", p1)
+    assert(v1 == -120 and v2 == -100000 and v3 == 0x123456789A and v4 == -9876543210 and v5 == 1234567890123 and v6 == -42 and nxt == #p1 + 1)
+    local pAlign = string.pack("!8bXi4bXd", 7, 9)
+    assert(#pAlign == 8 and string.packsize("!8bXi4bXd") == 8)
+    local a1, a2 = string.unpack("!8bXi4bXd", pAlign)
+    assert(a1 == 7 and a2 == 9)
+    assert(not pcall(string.pack, "s1", string.rep("x", 256)))
+    assert(not pcall(string.pack, "Xc4", 1))
+    local ps = string.pack("s1s2", "hi", "world")
+    local s1, s2 = string.unpack("s1s2", ps)
+    assert(s1 == "hi" and s2 == "world")
+    score = score + 100
+  end
+
+  -- 6. coroutine.running(), coroutine.close() with <close> finalizers, coroutine.wrap error propagation
+  do
+    local mainCo, isMain = coroutine.running()
+    assert(isMain == true)
+    local closedLog = {}
+    local co
+    co = coroutine.create(function()
+      local cur, m = coroutine.running()
+      assert(cur == co and m == false)
+      local c1 <close> = setmetatable({}, { __close = function() closedLog[#closedLog + 1] = "c1" end })
+      local c2 <close> = setmetatable({}, { __close = function() closedLog[#closedLog + 1] = "c2" end })
+      coroutine.yield(55)
+      return c1, c2
+    end)
+    local okR, vR = coroutine.resume(co)
+    assert(okR and vR == 55 and coroutine.status(co) == "suspended")
+    local okC = coroutine.close(co)
+    assert(okC == true and coroutine.status(co) == "dead")
+    assert(#closedLog == 2 and closedLog[1] == "c2" and closedLog[2] == "c1")
+    -- Closing an already dead coroutine returns true
+    assert(coroutine.close(co) == true)
+    -- coroutine.wrap error propagation
+    local w = coroutine.wrap(function() error("wrap-fail") end)
+    local wok, werr = pcall(w)
+    assert(not wok and string.find(werr, "wrap-fail", 1, true) ~= nil)
+    score = score + 100
+  end
+
+  -- 7. FFI: 64-bit signed/unsigned bitfields, ffi.fill default byte 0, ffi.alignof on nested structs/arrays
+  do
+    if not _G._core7_ffi_init then
+      ffi.cdef[[
+        struct R7BF64 { uint64_t u40 : 40; int64_t s24 : 24; uint64_t flag : 1; int64_t s63 : 63; };
+        struct R7Inner { uint8_t tag; double val; };
+        struct R7Outer { uint8_t hdr; struct R7Inner items[3]; };
+      ]]
+      _G._core7_ffi_init = true
+    end
+    local bf = ffi.new("struct R7BF64")
+    bf.u40 = 0x123456789ULL
+    bf.s24 = -123456
+    bf.flag = 1
+    bf.s63 = -98765432101LL
+    assert(bf.u40 == 0x123456789ULL and bf.s24 == -123456LL)
+    assert(bf.flag == 1ULL and bf.s63 == -98765432101LL)
+    assert(ffi.sizeof("struct R7BF64") == 16 and ffi.alignof("struct R7BF64") == 8)
+
+    local buf = ffi.new("uint8_t[8]")
+    ffi.fill(buf, 8, 0x5A)
+    assert(buf[0] == 0x5A and buf[7] == 0x5A)
+    ffi.fill(buf, 4)  -- default byte 0
+    assert(buf[0] == 0 and buf[3] == 0 and buf[4] == 0x5A)
+
+    assert(ffi.alignof("struct R7Inner") == 8)
+    assert(ffi.alignof("struct R7Outer") == 8)
+    assert(ffi.alignof("struct R7Inner[4]") == 8)
+    assert(ffi.sizeof("struct R7Inner") == 16 and ffi.sizeof("struct R7Outer") == 56)
+    score = score + 100
+  end
+
+  return score
+end
+)lua",
+       "return core7_test()"},
   };
 
   // Verify LUA_PATH / LUA_CPATH ';;' default substitution
