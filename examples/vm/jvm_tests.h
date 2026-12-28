@@ -11703,6 +11703,1300 @@ __attribute__((noinline, cold)) static int runJvmCore5Tests(bool verifyIr, bool 
   return 0;
 }
 
+// --- Round 6: Correctness Audit & Core 6 Stdlib Tests (interp == JIT --verify-ir) ---
+__attribute__((noinline, cold)) static int runJvmCore6Tests(bool verifyIr, bool dumpIr) {
+  auto runBoth = [&](JvmRuntime& rt, JClass* tc, const char* mn, const char* md, const std::vector<JVal>& args, int32_t expect) -> bool {
+    JMethod* m = rt.findMethod(tc, mn, md);
+    if (!m || !m->jitFn)
+      return fprintf(stderr, "FAIL Core6 %s.%s: missing or not JITted\n", tc->name.c_str(), mn), false;
+    bool savedJit = rt.jitEnabled;
+    rt.jitEnabled = false;
+    int32_t iv = interpret(rt, *tc, *m, args).i();
+    rt.jitEnabled = savedJit;
+    JVal jv;
+    if (!callJitFn(m, args, jv))
+      return fprintf(stderr, "FAIL Core6 %s.%s: callJitFn failed\n", tc->name.c_str(), mn), false;
+    if (iv != expect || jv.i() != expect)
+      return fprintf(stderr, "FAIL Core6 %s.%s: interp=%d jit=%d expected=%d\n", tc->name.c_str(), mn, iv, jv.i(), expect), false;
+    return true;
+  };
+
+  // === Part A: JVMS & JIT Correctness Audit ===
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+
+    // Helper class Core6Body { double x, vx; }
+    {
+      ClassWriter bw("Core6Body");
+      uint16_t mObjInit = bw.m("java/lang/Object.<init>:()V");
+      uint16_t fx = bw.f("Core6Body.x:D"), fvx = bw.f("Core6Body.vx:D");
+      bw.addField(0x0001, "x", "D");
+      bw.addField(0x0001, "vx", "D");
+      ByteBuf c;
+      c.u1(0x2a);
+      c.isp(mObjInit);
+      c.put({0x2a, 0x27});
+      c.pf(fx);
+      c.put({0x2a, 0x29});
+      c.pf(fvx);
+      c.u1(0xb1);
+      bw.addMethod(0x0001, "<init>", "(DD)V", 4, 5, c);
+      if (!bw.loadInto(rt))
+        return 1;
+    }
+
+    // Helper class BadClinit6 { static int val; static { throw new RuntimeException("boom"); } }
+    {
+      ClassWriter cw("BadClinit6");
+      uint16_t cRe = cw.addClass("java/lang/RuntimeException");
+      uint16_t mReInit = cw.m("java/lang/RuntimeException.<init>:(Ljava/lang/String;)V");
+      uint16_t sBoom = cw.addString("boom");
+      cw.addField(0x0009, "val", "I");
+      ByteBuf c;
+      c.op2(0xbb, cRe);
+      c.u1(0x59);
+      c.ldc(sBoom);
+      c.isp(mReInit);
+      c.u1(0xbf);
+      cw.addMethod(0x0008, "<clinit>", "()V", 3, 1, c);
+      if (!cw.loadInto(rt))
+        return 1;
+    }
+
+    ClassWriter cw("Core6CorrectTest");
+    uint16_t cAe = cw.addClass("java/lang/ArithmeticException");
+    uint16_t cAse = cw.addClass("java/lang/ArrayStoreException");
+    uint16_t cNase = cw.addClass("java/lang/NegativeArraySizeException");
+    uint16_t cNpe = cw.addClass("java/lang/NullPointerException");
+    uint16_t cEiie = cw.addClass("java/lang/ExceptionInInitializerError");
+    uint16_t cNcdfe = cw.addClass("java/lang/NoClassDefFoundError");
+    uint16_t cObjArr = cw.addClass("[Ljava/lang/Object;");
+    uint16_t cClonArr = cw.addClass("[Ljava/lang/Cloneable;");
+    uint16_t cStrArr = cw.addClass("[Ljava/lang/String;");
+    uint16_t cInt2D = cw.addClass("[[I");
+    uint16_t cClone = cw.addClass("java/lang/Cloneable");
+    uint16_t cSer = cw.addClass("java/io/Serializable");
+    uint16_t cStr = cw.addClass("java/lang/String");
+    uint16_t cBody = cw.addClass("Core6Body");
+    uint16_t mBodyInit = cw.m("Core6Body.<init>:(DD)V");
+    uint16_t fBodyX = cw.f("Core6Body.x:D");
+    uint16_t fBodyVx = cw.f("Core6Body.vx:D");
+    uint16_t fBadVal = cw.f("BadClinit6.val:I");
+    uint16_t mIntBox = cw.m("java/lang/Integer.valueOf:(I)Ljava/lang/Integer;");
+    uint16_t mThrCause = cw.m("java/lang/Throwable.getCause:()Ljava/lang/Throwable;");
+    uint16_t mStrEq = cw.m("java/lang/String.equals:(Ljava/lang/Object;)Z");
+    uint16_t mPromoLoop = cw.m("Core6CorrectTest.promoLoop:(LCore6Body;[LCore6Body;)V");
+    uint16_t mNestedPromo = cw.m("Core6CorrectTest.nestedPromo:([LCore6Body;)D");
+    uint16_t kIntMin = cw.addInt(INT32_MIN);
+    uint16_t kIntMax = cw.addInt(INT32_MAX);
+    uint16_t kLongMin = cw.addLong(INT64_MIN);
+    uint16_t kLongMax = cw.addLong(INT64_MAX);
+    uint16_t kD2e31 = cw.addDouble(2147483648.0);
+    uint16_t kDn2e31 = cw.addDouble(-2147483649.0);
+    uint16_t kD1e30 = cw.addDouble(1e30);
+    uint16_t kDn1e30 = cw.addDouble(-1e30);
+    uint16_t kD429 = cw.addDouble(42.9);
+    uint16_t kDn429 = cw.addDouble(-42.9);
+    uint16_t kD1e20 = cw.addDouble(1e20);
+    uint16_t kDn1e20 = cw.addDouble(-1e20);
+    uint16_t kD2 = cw.addDouble(2.0);
+    uint16_t kD3 = cw.addDouble(3.0);
+    uint16_t kD5 = cw.addDouble(5.0);
+    uint16_t kD7 = cw.addDouble(7.0);
+    uint16_t kD11 = cw.addDouble(11.0);
+    uint16_t sOk = cw.addString("ok");
+    uint16_t sWide = cw.addString("wide!");
+
+    // 1. testDivRem(int neg1, int zero, long lneg1, long lzero) -> 63
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x03, 0x36, 6});  // score = 0 (loc 6)
+      // bit 1: INT32_MIN / neg1 == INT32_MIN && INT32_MIN % neg1 == 0
+      c.ldc(kIntMin);
+      c.put({0x1a, 0x6c});  // idiv
+      c.ldc(kIntMin);
+      c.condBit(6, 0xa0, 1);
+      c.ldc(kIntMin);
+      c.put({0x1a, 0x70});  // irem
+      c.condBit(6, 0x9a, 2);
+      // bit 4: INT32_MIN / -1 (const) == INT32_MIN && INT32_MIN % -1 (const) == 0
+      c.ldc(kIntMin);
+      c.put({0x02, 0x6c});
+      c.ldc(kIntMin);
+      c.u1(0x64);  // 0
+      c.ldc(kIntMin);
+      c.put({0x02, 0x70, 0x60});  // + 0 = 0
+      c.condBit(6, 0x9a, 4);
+      // bit 8: INT64_MIN / lneg1 == INT64_MIN && INT64_MIN % lneg1 == 0L
+      c.op2(0x14, kLongMin);
+      c.put({0x20, 0x6d});  // ldiv (loc 2..3)
+      c.op2(0x14, kLongMin);
+      c.u1(0x94);
+      c.condBit(6, 0x9a, 8);
+      c.op2(0x14, kLongMin);
+      c.put({0x20, 0x71, 0x09, 0x94});  // lrem == 0L
+      c.condBit(6, 0x9a, 16);
+      // bit 32: 1 / zero throws ArithmeticException AND 1L / lzero throws ArithmeticException
+      size_t t1s = c.b.size();
+      c.put({0x04, 0x1b, 0x6c, 0x57});  // 1 / zero; pop
+      size_t t1e = c.b.size();
+      size_t j1 = c.br(0xa7);
+      size_t h1 = c.b.size();
+      ex.push_back({(uint16_t)t1s, (uint16_t)t1e, (uint16_t)h1, cAe});
+      c.u1(0x57);
+      size_t t2s = c.b.size();
+      c.put({0x0a, 0x16, 4, 0x6d, 0x58});  // 1L / lzero; pop2
+      size_t t2e = c.b.size();
+      size_t j2 = c.br(0xa7);
+      size_t h2 = c.b.size();
+      ex.push_back({(uint16_t)t2s, (uint16_t)t2e, (uint16_t)h2, cAe});
+      c.put({0x57, 0x15, 6, 0x10, 32, 0x80, 0x36, 6});
+      c.patchBrHere(j1);
+      c.patchBrHere(j2);
+      c.put({0x15, 6, 0xac});
+      cw.addMethod(0x0009, "testDivRem", "(IIJJ)I", 6, 8, std::move(c.b), std::move(ex));
+    }
+
+    // 2. testFloatConv() -> 255 (f2i, f2l, d2i, d2l on NaN, +Inf, -Inf, overflow, normal)
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // loc0 = score
+      // loc1 = 0.0f / 0.0f (fNaN), loc2 = 1.0f / 0.0f (+fInf), loc3 = -1.0f / 0.0f (-fInf)
+      c.put({0x0b, 0x0b, 0x6e, 0x44, 0x0c, 0x0b, 0x6e, 0x45, 0x0c, 0x76, 0x0b, 0x6e, 0x46});
+      // loc4..5 = 0.0 / 0.0 (dNaN), loc6..7 = +dInf, loc8..9 = -dInf
+      c.put({0x0e, 0x0e, 0x6f, 0x39, 4, 0x0f, 0x0e, 0x6f, 0x39, 6, 0x0f, 0x77, 0x0e, 0x6f, 0x39, 8});
+      // bit 1: f2i(NaN) == 0 && d2i(NaN) == 0
+      c.put({0x23, 0x8b, 0x18, 4, 0x8e, 0x80});
+      c.condBit(0, 0x9a, 1);
+      // bit 2: f2i(+Inf) == MAX && f2i(-Inf) == MIN
+      c.put({0x24, 0x8b});
+      c.ldc(kIntMax);
+      c.u1(0x64);
+      c.put({0x25, 0x8b});
+      c.ldc(kIntMin);
+      c.put({0x64, 0x80});
+      c.condBit(0, 0x9a, 2);
+      // bit 4: d2i(+Inf) == MAX && d2i(-Inf) == MIN && d2i(2^31) == MAX && d2i(-2^31-1) == MIN
+      c.put({0x18, 6, 0x8e});
+      c.ldc(kIntMax);
+      c.u1(0x64);
+      c.put({0x18, 8, 0x8e});
+      c.ldc(kIntMin);
+      c.put({0x64, 0x80});
+      c.op2(0x14, kD2e31);
+      c.u1(0x8e);
+      c.ldc(kIntMax);
+      c.put({0x64, 0x80});
+      c.op2(0x14, kDn2e31);
+      c.u1(0x8e);
+      c.ldc(kIntMin);
+      c.put({0x64, 0x80});
+      c.condBit(0, 0x9a, 4);
+      // bit 8: f2l(NaN) == 0L && d2l(NaN) == 0L
+      c.put({0x23, 0x8c, 0x18, 4, 0x8f, 0x81, 0x09, 0x94});
+      c.condBit(0, 0x9a, 8);
+      // bit 16: f2l(+Inf) == LMAX && f2l(-Inf) == LMIN
+      c.put({0x24, 0x8c});
+      c.op2(0x14, kLongMax);
+      c.u1(0x94);
+      c.put({0x25, 0x8c});
+      c.op2(0x14, kLongMin);
+      c.put({0x94, 0x80});
+      c.condBit(0, 0x9a, 16);
+      // bit 32: d2l(+Inf) == LMAX && d2l(-Inf) == LMIN && d2l(1e30) == LMAX && d2l(-1e30) == LMIN
+      c.put({0x18, 6, 0x8f});
+      c.op2(0x14, kLongMax);
+      c.u1(0x94);
+      c.put({0x18, 8, 0x8f});
+      c.op2(0x14, kLongMin);
+      c.put({0x94, 0x80});
+      c.op2(0x14, kD1e30);
+      c.u1(0x8f);
+      c.op2(0x14, kLongMax);
+      c.put({0x94, 0x80});
+      c.op2(0x14, kDn1e30);
+      c.u1(0x8f);
+      c.op2(0x14, kLongMin);
+      c.put({0x94, 0x80});
+      c.condBit(0, 0x9a, 32);
+      // bit 64: f2i(d2f(1e20)) == MAX && f2i(d2f(-1e20)) == MIN
+      c.op2(0x14, kD1e20);
+      c.put({0x90, 0x8b});
+      c.ldc(kIntMax);
+      c.u1(0x64);
+      c.op2(0x14, kDn1e20);
+      c.put({0x90, 0x8b});
+      c.ldc(kIntMin);
+      c.put({0x64, 0x80});
+      c.condBit(0, 0x9a, 64);
+      // bit 128: normal truncation d2i(42.9)==42, d2i(-42.9)==-42, d2l(42.9)==42L, d2l(-42.9)==-42L
+      c.op2(0x14, kD429);
+      c.put({0x8e, 0x10, 42, 0x64});
+      c.op2(0x14, kDn429);
+      c.put({0x8e, 0x10, (uint8_t)-42, 0x64, 0x80});
+      c.op2(0x14, kD429);
+      c.put({0x8f, 0x10, 42, 0x85, 0x94, 0x80});
+      c.op2(0x14, kDn429);
+      c.put({0x8f, 0x10, (uint8_t)-42, 0x85, 0x94, 0x80});
+      c.condBit(0, 0x9a, 128);
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testFloatConv", "()I", 6, 12, c);
+    }
+
+    // 3. testNanCmpShifts(int s32, int s33, int s64, int s65) -> 63
+    {
+      ByteBuf c;
+      c.put({0x03, 0x36, 4});  // score = loc 4
+      // loc 5 = fNaN, loc 6..7 = dNaN
+      c.put({0x0b, 0x0b, 0x6e, 0x38, 5, 0x0e, 0x0e, 0x6f, 0x39, 6});
+      // bit 1: unfused fcmpl(NaN,1)==-1, fcmpg(NaN,1)==1, dcmpl(1,NaN)==-1, dcmpg(1,NaN)==1
+      c.put({0x17, 5, 0x0c, 0x95, 0x02, 0x64});  // -1 - (-1) = 0
+      c.put({0x17, 5, 0x0c, 0x96, 0x04, 0x64, 0x80});
+      c.put({0x0f, 0x18, 6, 0x97, 0x02, 0x64, 0x80});
+      c.put({0x0f, 0x18, 6, 0x98, 0x04, 0x64, 0x80});
+      c.condBit(4, 0x9a, 1);
+      // bit 2: fused fcmpl + iflt TAKEN on NaN; fcmpl + ifgt NOT taken on NaN
+      c.put({0x17, 5, 0x0c, 0x95});
+      size_t ok1 = c.br(0x9b);  // iflt
+      size_t fail2 = c.br(0xa7);
+      c.patchBrHere(ok1);
+      c.put({0x17, 5, 0x0c, 0x95});
+      size_t bad2 = c.br(0x9d);  // ifgt (must NOT jump)
+      c.put({0x15, 4, 0x05, 0x80, 0x36, 4});
+      c.patchBrHere(fail2);
+      c.patchBrHere(bad2);
+      // bit 4: fused dcmpg + ifgt TAKEN on NaN; dcmpl + ifeq NOT taken; dcmpg + ifne TAKEN
+      c.put({0x18, 6, 0x0f, 0x98});
+      size_t ok3 = c.br(0x9d);  // ifgt
+      size_t fail4 = c.br(0xa7);
+      c.patchBrHere(ok3);
+      c.put({0x18, 6, 0x0f, 0x97});
+      size_t bad4a = c.br(0x99);  // ifeq (must NOT jump)
+      c.put({0x18, 6, 0x0f, 0x98});
+      size_t ok4 = c.br(0x9a);  // ifne (MUST jump)
+      size_t fail4b = c.br(0xa7);
+      c.patchBrHere(ok4);
+      c.put({0x15, 4, 0x07, 0x80, 0x36, 4});
+      c.patchBrHere(fail4);
+      c.patchBrHere(bad4a);
+      c.patchBrHere(fail4b);
+      // bit 8: int shifts & 31: (1 << s32)==1, (1 << s33)==2, (-8 >> s33)==-4, (-1 >>> s32)==-1
+      c.put({0x04, 0x1a, 0x78, 0x04, 0x64});
+      c.put({0x04, 0x1b, 0x78, 0x05, 0x64, 0x80});
+      c.put({0x10, (uint8_t)-8, 0x1b, 0x7a, 0x10, (uint8_t)-4, 0x64, 0x80});
+      c.put({0x02, 0x1a, 0x7c, 0x02, 0x64, 0x80});
+      c.condBit(4, 0x9a, 8);
+      // bit 16: long shifts & 63: (1L << s64)==1L, (1L << s65)==2L, (-8L >> s65)==-4L, (-1L >>> s64)==-1L
+      c.put({0x0a, 0x1c, 0x79, 0x0a, 0x94});
+      c.put({0x0a, 0x1d, 0x79, 0x05, 0x85, 0x94, 0x80});
+      c.put({0x10, (uint8_t)-8, 0x85, 0x1d, 0x7b, 0x10, (uint8_t)-4, 0x85, 0x94, 0x80});
+      c.put({0x02, 0x85, 0x1c, 0x7d, 0x02, 0x85, 0x94, 0x80});
+      c.condBit(4, 0x9a, 16);
+      // bit 32: -1 >>> 31 == 1 and -1L >>> 63 == 1L
+      c.put({0x02, 0x10, 31, 0x7c, 0x04, 0x64});
+      c.put({0x02, 0x85, 0x10, 63, 0x7d, 0x0a, 0x94, 0x80});
+      c.condBit(4, 0x9a, 32);
+      c.put({0x15, 4, 0xac});
+      cw.addMethod(0x0009, "testNanCmpShifts", "(IIII)I", 6, 10, c);
+    }
+
+    // 4. testWideLocals() -> 15 (ALL 11 wide sub-opcodes with locals >= 256!)
+    {
+      ByteBuf c;
+      auto wideOp = [&](uint8_t sub, uint16_t loc) {
+        c.u1(0xc4);
+        c.u1(sub);
+        c.u2(loc);
+      };
+      // wide istore 260 = 10; wide iinc 260 +7; wide iinc 260 -2 => 15
+      c.put({0x10, 10});
+      wideOp(0x36, 260);
+      c.put({0xc4, 0x84, 1, 4, 0, 7});
+      c.put({0xc4, 0x84, 1, 4, 0xff, 0xfe});
+      // wide lstore 262 = 100L
+      c.put({0x10, 100, 0x85});
+      wideOp(0x37, 262);
+      // wide fstore 264 = 2.0f
+      c.u1(0x0d);
+      wideOp(0x38, 264);
+      // wide dstore 266 = 3.0
+      c.op2(0x14, kD3);
+      wideOp(0x39, 266);
+      // wide astore 268 = "wide!"
+      c.ldc(sWide);
+      wideOp(0x3a, 268);
+      // Read all back via wide loads: 15 + (100L == 100L ? 0 : 1000) + (int)2.0f + (int)3.0 + ("wide!".equals("wide!") ? 1 : 0) = 21
+      wideOp(0x15, 260);    // 15
+      wideOp(0x16, 262);    // 100L
+      c.u1(0x88);           // 100
+      c.u1(0x60);           // 115
+      wideOp(0x17, 264);    // 2.0f
+      c.put({0x8b, 0x60});  // 117
+      wideOp(0x18, 266);    // 3.0
+      c.put({0x8e, 0x60});  // 120
+      wideOp(0x19, 268);
+      c.ldc(sWide);
+      c.iv(mStrEq);         // 1
+      c.put({0x60, 0xac});  // 121
+      cw.addMethod(0x0009, "testWideLocals", "()I", 6, 272, c);
+    }
+
+    // 5. testArrayTypes() -> 255 (covariance, Cloneable/Serializable, checkcast, ArrayStoreException, NegativeArraySizeException)
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      c.put({0x03, 0x3b});  // score = loc0
+      // loc1 = new int[2][2], loc2 = new String[2], loc3 = new int[2]
+      c.put({0x05, 0x05});
+      c.op2u1(0xc5, cInt2D, 2);
+      c.u1(0x4c);
+      c.u1(0x05);
+      c.op2(0xbd, cStr);
+      c.u1(0x4d);
+      c.put({0x05, 0xbc, 10, 0x4e});
+      // bit 1: int[][] instanceof Object[] && int[][] instanceof Cloneable[]
+      c.u1(0x2b);
+      c.op2(0xc1, cObjArr);
+      c.u1(0x2b);
+      c.op2(0xc1, cClonArr);
+      c.put({0x60, 0x05});
+      c.condBit(0, 0xa0, 1);
+      // bit 2: String[] instanceof Object[] && instanceof Cloneable && instanceof Serializable
+      c.u1(0x2c);
+      c.op2(0xc1, cObjArr);
+      c.u1(0x2c);
+      c.op2(0xc1, cClone);
+      c.put({0x60, 0x2c});
+      c.op2(0xc1, cSer);
+      c.put({0x60, 0x06});
+      c.condBit(0, 0xa0, 2);
+      // bit 4: int[] instanceof Cloneable && instanceof Serializable && !(int[] instanceof Object[])
+      c.u1(0x2d);
+      c.op2(0xc1, cClone);
+      c.u1(0x2d);
+      c.op2(0xc1, cSer);
+      c.put({0x60, 0x2d});
+      c.op2(0xc1, cObjArr);
+      c.put({0x64, 0x05});
+      c.condBit(0, 0xa0, 4);
+      // bit 8: (Object[])strArr -> (String[])oa succeeds & oa[0]="ok" works
+      c.u1(0x2c);
+      c.op2(0xc0, cObjArr);
+      c.u1(0x59);
+      c.op2(0xc0, cStrArr);
+      c.put({0x57, 0x59, 0x03});
+      c.ldc(sOk);
+      c.put({0x53, 0x03, 0x32});
+      c.ldc(sOk);
+      c.iv(mStrEq);
+      c.condBit(0, 0x99, 8);
+      // bit 16: oa[1] = Integer.valueOf(7) throws ArrayStoreException
+      size_t ts1 = c.b.size();
+      c.u1(0x2c);
+      c.op2(0xc0, cObjArr);
+      c.put({0x04, 0x10, 7});
+      c.is(mIntBox);
+      c.u1(0x53);
+      size_t te1 = c.b.size();
+      size_t sk1 = c.br(0xa7);
+      size_t h1 = c.b.size();
+      ex.push_back({(uint16_t)ts1, (uint16_t)te1, (uint16_t)h1, cAse});
+      c.put({0x57, 0x1a, 0x10, 16, 0x80, 0x3b});
+      c.patchBrHere(sk1);
+      // bit 32: newarray(-1) throws NegativeArraySizeException
+      size_t ts2 = c.b.size();
+      c.put({0x02, 0xbc, 10, 0x57});
+      size_t te2 = c.b.size();
+      size_t sk2 = c.br(0xa7);
+      size_t h2 = c.b.size();
+      ex.push_back({(uint16_t)ts2, (uint16_t)te2, (uint16_t)h2, cNase});
+      c.put({0x57, 0x1a, 0x10, 32, 0x80, 0x3b});
+      c.patchBrHere(sk2);
+      // bit 64: anewarray(-2) throws NegativeArraySizeException
+      size_t ts3 = c.b.size();
+      c.put({0x10, (uint8_t)-2});
+      c.op2(0xbd, cStr);
+      c.u1(0x57);
+      size_t te3 = c.b.size();
+      size_t sk3 = c.br(0xa7);
+      size_t h3 = c.b.size();
+      ex.push_back({(uint16_t)ts3, (uint16_t)te3, (uint16_t)h3, cNase});
+      c.put({0x57, 0x1a, 0x10, 64, 0x80, 0x3b});
+      c.patchBrHere(sk3);
+      // bit 128: multianewarray(2, -1) throws NegativeArraySizeException
+      size_t ts4 = c.b.size();
+      c.put({0x05, 0x02});
+      c.op2u1(0xc5, cInt2D, 2);
+      c.u1(0x57);
+      size_t te4 = c.b.size();
+      size_t sk4 = c.br(0xa7);
+      size_t h4 = c.b.size();
+      ex.push_back({(uint16_t)ts4, (uint16_t)te4, (uint16_t)h4, cNase});
+      c.put({0x57, 0x1a, 0x11, 0, 128, 0x80, 0x3b});
+      c.patchBrHere(sk4);
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testArrayTypes", "()I", 6, 5, std::move(c.b), std::move(ex));
+    }
+
+    // 6a. promoLoop(Core6Body bi, Core6Body[] arr) -> promotes bi.vx; null element mid-loop MUST flush bi.vx before NPE!
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3d});  // j = 0 (loc2)
+      size_t hdr = c.b.size();
+      c.put({0x1c, 0x2b, 0xbe});        // j, arr.length
+      size_t exitBr = c.br(0xa2);       // if_icmpge exit
+      c.put({0x2b, 0x1c, 0x32, 0x4e});  // bj = arr[j] (loc3)
+      // bi.vx = bi.vx + bj.x
+      c.put({0x2a, 0x2a});
+      c.gf(fBodyVx);
+      c.u1(0x2d);
+      c.gf(fBodyX);
+      c.u1(0x63);
+      c.pf(fBodyVx);
+      // bj.vx = bj.vx + bi.x
+      c.put({0x2d, 0x2d});
+      c.gf(fBodyVx);
+      c.u1(0x2a);
+      c.gf(fBodyX);
+      c.u1(0x63);
+      c.pf(fBodyVx);
+      c.put({0x84, 2, 1});
+      size_t back = c.br(0xa7);
+      c.patchBr(back, hdr);
+      c.patchBrHere(exitBr);
+      c.u1(0xb1);
+      cw.addMethod(0x0009, "promoLoop", "(LCore6Body;[LCore6Body;)V", 6, 5, c);
+    }
+
+    // 6b. nestedPromo(Core6Body[] arr) -> outer i / inner j=i+1 FieldPromo + ValidatedDistinctRefArr; returns sum of vx
+    {
+      ByteBuf c;
+      c.put({0x2a, 0xbe, 0x3c, 0x03, 0x3d});  // n = arr.length (loc1), i = 0 (loc2)
+      size_t oHdr = c.b.size();
+      c.put({0x1c, 0x1b});
+      size_t oExit = c.br(0xa2);
+      c.put({0x2a, 0x1c, 0x32, 0x4e});     // bi = arr[i] (loc3)
+      c.put({0x1c, 0x04, 0x60, 0x36, 4});  // j = i + 1 (loc4)
+      size_t iHdr = c.b.size();
+      c.put({0x15, 4, 0x1b});
+      size_t iExit = c.br(0xa2);
+      c.put({0x2a, 0x15, 4, 0x32, 0x3a, 5});  // bj = arr[j] (loc5)
+      c.put({0x2d, 0x2d});
+      c.gf(fBodyVx);
+      c.put({0x19, 5});
+      c.gf(fBodyX);
+      c.u1(0x63);
+      c.pf(fBodyVx);
+      c.put({0x19, 5, 0x19, 5});
+      c.gf(fBodyVx);
+      c.u1(0x2d);
+      c.gf(fBodyX);
+      c.u1(0x63);
+      c.pf(fBodyVx);
+      c.put({0x84, 4, 1});
+      size_t iBack = c.br(0xa7);
+      c.patchBr(iBack, iHdr);
+      c.patchBrHere(iExit);
+      c.put({0x84, 2, 1});
+      size_t oBack = c.br(0xa7);
+      c.patchBr(oBack, oHdr);
+      c.patchBrHere(oExit);
+      // sum arr[0..n-1].vx (handles distinct & aliased!)
+      c.put({0x0e, 0x39, 6, 0x03, 0x3d});  // sum = 0.0 (loc6..7), i = 0
+      size_t sHdr = c.b.size();
+      c.put({0x1c, 0x1b});
+      size_t sExit = c.br(0xa2);
+      c.put({0x18, 6, 0x2a, 0x1c, 0x32});
+      c.gf(fBodyVx);
+      c.put({0x63, 0x39, 6, 0x84, 2, 1});
+      size_t sBack = c.br(0xa7);
+      c.patchBr(sBack, sHdr);
+      c.patchBrHere(sExit);
+      c.put({0x18, 6, 0xaf});
+      cw.addMethod(0x0009, "nestedPromo", "([LCore6Body;)D", 6, 9, c);
+    }
+
+    // 6c. testPromoAndClinit() -> 15
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      auto newBody = [&](uint16_t kx) {
+        c.op2(0xbb, cBody);
+        c.u1(0x59);
+        c.op2(0x14, kx);
+        c.u1(0x0e);
+        c.isp(mBodyInit);
+      };
+      c.put({0x03, 0x3b});  // score = loc0
+      // bit 1: promoLoop with {b0(3), b1(5), null} throws NPE AND flushes bi.vx == 8.0!
+      newBody(kD2);
+      c.u1(0x4c);  // loc1 = bi(x=2, vx=0)
+      c.u1(0x06);
+      c.op2(0xbd, cBody);
+      c.put({0x59, 0x03});
+      newBody(kD3);
+      c.put({0x53, 0x59, 0x04});
+      newBody(kD5);
+      c.put({0x53, 0x59, 0x05, 0x01, 0x53, 0x4d});  // loc2 = {b0(3), b1(5), null}
+      size_t ts1 = c.b.size();
+      c.put({0x2b, 0x2c});
+      c.is(mPromoLoop);
+      size_t te1 = c.b.size();
+      size_t sk1 = c.br(0xa7);
+      size_t h1 = c.b.size();
+      ex.push_back({(uint16_t)ts1, (uint16_t)te1, (uint16_t)h1, cNpe});
+      c.put({0x57, 0x2b});
+      c.gf(fBodyVx);
+      c.put({0x8e, 0x10, 8});  // (int)bi.vx == 8
+      c.condBit(0, 0xa0, 1);
+      c.patchBrHere(sk1);
+
+      // bit 2: nestedPromo on distinct 5-body array {2,3,5,7,11}: sum = 4*(2+3+5+7+11) = 112
+      c.u1(0x08);
+      c.op2(0xbd, cBody);
+      uint16_t ks[5] = {kD2, kD3, kD5, kD7, kD11};
+      for (int i = 0; i < 5; i++) {
+        c.put({0x59, (uint8_t)(0x03 + i)});
+        newBody(ks[i]);
+        c.u1(0x53);
+      }
+      c.is(mNestedPromo);
+      c.put({0x8e, 0x10, 112});
+      c.condBit(0, 0xa0, 2);
+
+      // bit 4: nestedPromo on aliased array {b0(3), b0(3), b1(5)}:
+      // (0,1): b0.vx += 3, b0.vx += 3 -> 6; (0,2): b0.vx += 5 -> 11, b1.vx += 3 -> 3;
+      // (1,2): b0.vx += 5 -> 16, b1.vx += 3 -> 6; sum = 16 + 16 + 6 = 38!
+      newBody(kD3);
+      c.u1(0x4c);  // loc1 = b0
+      c.u1(0x06);
+      c.op2(0xbd, cBody);
+      c.put({0x59, 0x03, 0x2b, 0x53, 0x59, 0x04, 0x2b, 0x53, 0x59, 0x05});
+      newBody(kD5);
+      c.u1(0x53);
+      c.is(mNestedPromo);
+      c.put({0x8e, 0x10, 38});
+      c.condBit(0, 0xa0, 4);
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testPromoAndClinit", "()I", 8, 5, std::move(c.b), std::move(ex));
+    }
+
+    // 6d. testBadClinitFirst() -> 1 (catches ExceptionInInitializerError with cause), testBadClinitSecond() -> 1 (catches NoClassDefFoundError)
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      size_t ts = c.b.size();
+      c.op2(0xb2, fBadVal);
+      c.put({0x57, 0x03, 0xac});
+      size_t te = c.b.size();
+      size_t h = c.b.size();
+      ex.push_back({(uint16_t)ts, (uint16_t)te, (uint16_t)h, cEiie});
+      c.iv(mThrCause);
+      size_t bad = c.br(0xc6);
+      c.put({0x04, 0xac});
+      c.patchBrHere(bad);
+      c.put({0x03, 0xac});
+      cw.addMethod(0x0009, "testBadClinitFirst", "()I", 4, 2, std::move(c.b), std::move(ex));
+    }
+    {
+      ByteBuf c;
+      std::vector<ClassWriter::RawEx> ex;
+      size_t ts = c.b.size();
+      c.op2(0xb2, fBadVal);
+      c.put({0x57, 0x03, 0xac});
+      size_t te = c.b.size();
+      size_t h = c.b.size();
+      ex.push_back({(uint16_t)ts, (uint16_t)te, (uint16_t)h, cNcdfe});
+      c.put({0x57, 0x04, 0xac});
+      cw.addMethod(0x0009, "testBadClinitSecond", "()I", 4, 2, std::move(c.b), std::move(ex));
+    }
+
+    if (!cw.loadInto(rt))
+      return fprintf(stderr, "FAIL Core6CorrectTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return fprintf(stderr, "FAIL Core6CorrectTest JIT compile\n"), 1;
+    JClass* tc = rt.findClass("Core6CorrectTest");
+    if (!runBoth(rt, tc, "testDivRem", "(IIJJ)I", {JVal::ofInt(-1), JVal::ofInt(0), JVal::ofLong(-1), JVal::ofLong(0)}, 63))
+      return 1;
+    if (!runBoth(rt, tc, "testFloatConv", "()I", {}, 255))
+      return 1;
+    if (!runBoth(rt, tc, "testNanCmpShifts", "(IIII)I", {JVal::ofInt(32), JVal::ofInt(33), JVal::ofInt(64), JVal::ofInt(65)}, 63))
+      return 1;
+    if (!runBoth(rt, tc, "testWideLocals", "()I", {}, 121))
+      return 1;
+    if (!runBoth(rt, tc, "testArrayTypes", "()I", {}, 255))
+      return 1;
+    if (!runBoth(rt, tc, "testPromoAndClinit", "()I", {}, 7))
+      return 1;
+    // Test <clinit> failure state transition (ExceptionInInitializerError -> NoClassDefFoundError) under JIT:
+    {
+      JMethod* m1 = rt.findMethod(tc, "testBadClinitFirst", "()I");
+      JMethod* m2 = rt.findMethod(tc, "testBadClinitSecond", "()I");
+      JVal r1, r2;
+      if (!callJitFn(m1, {}, r1) || r1.i() != 1)
+        return fprintf(stderr, "FAIL Core6 BadClinitFirst (JIT): got=%d\n", r1.i()), 1;
+      if (!callJitFn(m2, {}, r2) || r2.i() != 1)
+        return fprintf(stderr, "FAIL Core6 BadClinitSecond (JIT): got=%d\n", r2.i()), 1;
+      // Reset clinit state and test identical behavior under interpreter:
+      JClass* bc = rt.findClass("BadClinit6");
+      bc->clinitState = 0;
+      bc->clinitDone = false;
+      bool savedJit = rt.jitEnabled;
+      rt.jitEnabled = false;
+      int32_t ir1 = interpret(rt, *tc, *m1, {}).i();
+      int32_t ir2 = interpret(rt, *tc, *m2, {}).i();
+      rt.jitEnabled = savedJit;
+      if (ir1 != 1 || ir2 != 1)
+        return fprintf(stderr, "FAIL Core6 BadClinit (interp): r1=%d r2=%d\n", ir1, ir2), 1;
+    }
+    gHeap.freeAll();
+  }
+
+  // === Part B: Core 6 Stdlib Features (WatchService, BitSet, Matcher Java 9+, ClassValue, StringTokenizer, Base64 MIME, File, ManagementFactory, ObjectIO) ===
+  {
+    JvmRuntime rt;
+    initRuntimeStreams(rt);
+
+    // Helper class Core6Cv extends java/lang/ClassValue
+    {
+      ClassWriter w("Core6Cv", "java/lang/ClassValue");
+      uint16_t mSupInit = w.m("java/lang/ClassValue.<init>:()V");
+      uint16_t fCnt = w.f("Core6Cv.calls:I");
+      uint16_t mClsNm = w.m("java/lang/Class.getName:()Ljava/lang/String;");
+      w.addField(0x0009, "calls", "I");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mSupInit);
+        c.u1(0xb1);
+        w.addMethod(0x0001, "<init>", "()V", 2, 1, c);
+      }
+      {
+        ByteBuf c;
+        c.op2(0xb2, fCnt);
+        c.put({0x04, 0x60});
+        c.op2(0xb3, fCnt);
+        c.u1(0x2b);
+        c.iv(mClsNm);
+        c.u1(0xb0);
+        w.addMethod(0x0004, "computeValue", "(Ljava/lang/Class;)Ljava/lang/Object;", 3, 2, c);
+      }
+      if (!w.loadInto(rt))
+        return 1;
+    }
+
+    // Helper class Core6MrFn implements Function<MatchResult, String> -> "[" + mr.group() + "]"
+    {
+      ClassWriter w("Core6MrFn");
+      w.addInterface("java/util/function/Function");
+      uint16_t mObjInit = w.m("java/lang/Object.<init>:()V");
+      uint16_t cMr = w.addClass("java/util/regex/MatchResult");
+      uint16_t mMrGrp = w.im("java/util/regex/MatchResult.group:()Ljava/lang/String;");
+      uint16_t mStrCat = w.m("java/lang/String.concat:(Ljava/lang/String;)Ljava/lang/String;");
+      uint16_t sL = w.addString("["), sR = w.addString("]");
+      {
+        ByteBuf c;
+        c.u1(0x2a);
+        c.isp(mObjInit);
+        c.u1(0xb1);
+        w.addMethod(0x0001, "<init>", "()V", 2, 1, c);
+      }
+      {
+        ByteBuf c;
+        c.ldc(sL);
+        c.u1(0x2b);
+        c.op2(0xc0, cMr);
+        c.op2(0xb9, mMrGrp);
+        c.put({1, 0});
+        c.iv(mStrCat);
+        c.ldc(sR);
+        c.iv(mStrCat);
+        c.u1(0xb0);
+        w.addMethod(0x0001, "apply", "(Ljava/lang/Object;)Ljava/lang/Object;", 4, 2, c);
+      }
+      if (!w.loadInto(rt))
+        return 1;
+    }
+
+    // Helper class Core6Ser implements Serializable (primitive arrays + transient field)
+    {
+      ClassWriter w("Core6Ser");
+      w.addInterface("java/io/Serializable");
+      uint16_t mObjInit = w.m("java/lang/Object.<init>:()V");
+      w.addField(0x0001, "keep", "I");
+      w.addField(0x0081, "secret", "I");  // ACC_PUBLIC | ACC_TRANSIENT
+      w.addField(0x0001, "ia", "[I");
+      w.addField(0x0001, "da", "[D");
+      w.addField(0x0001, "za", "[Z");
+      ByteBuf c;
+      c.u1(0x2a);
+      c.isp(mObjInit);
+      c.u1(0xb1);
+      w.addMethod(0x0001, "<init>", "()V", 2, 1, c);
+      if (!w.loadInto(rt))
+        return 1;
+    }
+
+    ClassWriter cw("Core6StdlibTest");
+    // BitSet refs
+    uint16_t cBs = cw.addClass("java/util/BitSet");
+    uint16_t mBsInit = cw.m("java/util/BitSet.<init>:()V");
+    uint16_t mBsSet1 = cw.m("java/util/BitSet.set:(I)V");
+    uint16_t mBsSet2 = cw.m("java/util/BitSet.set:(II)V");
+    uint16_t mBsSet3 = cw.m("java/util/BitSet.set:(IIZ)V");
+    uint16_t mBsFlip2 = cw.m("java/util/BitSet.flip:(II)V");
+    uint16_t mBsGet2 = cw.m("java/util/BitSet.get:(II)Ljava/util/BitSet;");
+    uint16_t mBsCard = cw.m("java/util/BitSet.cardinality:()I");
+    uint16_t mBsLen = cw.m("java/util/BitSet.length:()I");
+    uint16_t mBsPrevSet = cw.m("java/util/BitSet.previousSetBit:(I)I");
+    uint16_t mBsPrevClr = cw.m("java/util/BitSet.previousClearBit:(I)I");
+    uint16_t mBsStream = cw.m("java/util/BitSet.stream:()Ljava/util/stream/IntStream;");
+    uint16_t mBsToLong = cw.m("java/util/BitSet.toLongArray:()[J");
+    uint16_t mBsToByte = cw.m("java/util/BitSet.toByteArray:()[B");
+    uint16_t mBsValLong = cw.m("java/util/BitSet.valueOf:([J)Ljava/util/BitSet;");
+    uint16_t mBsValByte = cw.m("java/util/BitSet.valueOf:([B)Ljava/util/BitSet;");
+    uint16_t mBsClone = cw.m("java/util/BitSet.clone:()Ljava/lang/Object;");
+    uint16_t mBsEq = cw.m("java/util/BitSet.equals:(Ljava/lang/Object;)Z");
+    uint16_t mBsHash = cw.m("java/util/BitSet.hashCode:()I");
+    uint16_t mIsSum = cw.im("java/util/stream/IntStream.sum:()I");
+    // Matcher refs
+    uint16_t cMrFn = cw.addClass("Core6MrFn");
+    uint16_t mMrFnInit = cw.m("Core6MrFn.<init>:()V");
+    uint16_t mPatComp = cw.m("java/util/regex/Pattern.compile:(Ljava/lang/String;)Ljava/util/regex/Pattern;");
+    uint16_t mPatMat = cw.m("java/util/regex/Pattern.matcher:(Ljava/lang/CharSequence;)Ljava/util/regex/Matcher;");
+    uint16_t mMatRes = cw.m("java/util/regex/Matcher.results:()Ljava/util/stream/Stream;");
+    uint16_t mMatRepAllFn = cw.m("java/util/regex/Matcher.replaceAll:(Ljava/util/function/Function;)Ljava/lang/String;");
+    uint16_t mMatRep1Fn = cw.m("java/util/regex/Matcher.replaceFirst:(Ljava/util/function/Function;)Ljava/lang/String;");
+    uint16_t mMatReg = cw.m("java/util/regex/Matcher.region:(II)Ljava/util/regex/Matcher;");
+    uint16_t mMatRegS = cw.m("java/util/regex/Matcher.regionStart:()I");
+    uint16_t mMatRegE = cw.m("java/util/regex/Matcher.regionEnd:()I");
+    uint16_t mMatLook = cw.m("java/util/regex/Matcher.lookingAt:()Z");
+    uint16_t mMatHit = cw.m("java/util/regex/Matcher.hitEnd:()Z");
+    uint16_t mMatUseP = cw.m("java/util/regex/Matcher.usePattern:(Ljava/util/regex/Pattern;)Ljava/util/regex/Matcher;");
+    uint16_t mMatFind = cw.m("java/util/regex/Matcher.find:()Z");
+    uint16_t mMatQr = cw.m("java/util/regex/Matcher.quoteReplacement:(Ljava/lang/String;)Ljava/lang/String;");
+    uint16_t mStCnt = cw.im("java/util/stream/Stream.count:()J");
+    // ClassValue, StringTokenizer, Base64 MIME, File, ManagementFactory, WatchService, ObjectIO refs
+    uint16_t cCv = cw.addClass("Core6Cv");
+    uint16_t mCvInit = cw.m("Core6Cv.<init>:()V");
+    uint16_t mCvGet = cw.m("java/lang/ClassValue.get:(Ljava/lang/Class;)Ljava/lang/Object;");
+    uint16_t mCvRem = cw.m("java/lang/ClassValue.remove:(Ljava/lang/Class;)V");
+    uint16_t fCvCalls = cw.f("Core6Cv.calls:I");
+    uint16_t cStr = cw.addClass("java/lang/String");
+    uint16_t cStok = cw.addClass("java/util/StringTokenizer");
+    uint16_t mStokInit = cw.m("java/util/StringTokenizer.<init>:(Ljava/lang/String;Ljava/lang/String;Z)V");
+    uint16_t mStokCnt = cw.m("java/util/StringTokenizer.countTokens:()I");
+    uint16_t mStokNext = cw.m("java/util/StringTokenizer.nextToken:()Ljava/lang/String;");
+    uint16_t mB64MimeE = cw.m("java/util/Base64.getMimeEncoder:()Ljava/util/Base64$Encoder;");
+    uint16_t mB64MimeD = cw.m("java/util/Base64.getMimeDecoder:()Ljava/util/Base64$Decoder;");
+    uint16_t mB64EncS = cw.m("java/util/Base64$Encoder.encodeToString:([B)Ljava/lang/String;");
+    uint16_t mB64DecS = cw.m("java/util/Base64$Decoder.decode:(Ljava/lang/String;)[B");
+    uint16_t mStrEq = cw.m("java/lang/String.equals:(Ljava/lang/Object;)Z");
+    uint16_t mStrIdx = cw.m("java/lang/String.indexOf:(Ljava/lang/String;)I");
+    uint16_t mStrIdxC = cw.m("java/lang/String.indexOf:(I)I");
+    uint16_t cFile = cw.addClass("java/io/File");
+    uint16_t mFileInit = cw.m("java/io/File.<init>:(Ljava/lang/String;)V");
+    uint16_t mFileCnf = cw.m("java/io/File.createNewFile:()Z");
+    uint16_t mFileCanP = cw.m("java/io/File.getCanonicalPath:()Ljava/lang/String;");
+    uint16_t mFileToP = cw.m("java/io/File.toPath:()Ljava/nio/file/Path;");
+    uint16_t mFileSetX = cw.m("java/io/File.setExecutable:(Z)Z");
+    uint16_t mFileCanX = cw.m("java/io/File.canExecute:()Z");
+    uint16_t mFileSetW = cw.m("java/io/File.setWritable:(Z)Z");
+    uint16_t mFileSetR = cw.m("java/io/File.setReadable:(Z)Z");
+    uint16_t mFileRoots = cw.m("java/io/File.listRoots:()[Ljava/io/File;");
+    uint16_t mFileDel = cw.m("java/io/File.delete:()Z");
+    uint16_t mFileMkdir = cw.m("java/io/File.mkdirs:()Z");
+    uint16_t mMfRt = cw.m("java/lang/management/ManagementFactory.getRuntimeMXBean:()Ljava/lang/management/RuntimeMXBean;");
+    uint16_t mMfMem = cw.m("java/lang/management/ManagementFactory.getMemoryMXBean:()Ljava/lang/management/MemoryMXBean;");
+    uint16_t mRtPid = cw.m("java/lang/management/RuntimeMXBean.getPid:()J");
+    uint16_t mRtNm = cw.m("java/lang/management/RuntimeMXBean.getName:()Ljava/lang/String;");
+    uint16_t mRtUp = cw.m("java/lang/management/RuntimeMXBean.getUptime:()J");
+    uint16_t mMemHeap = cw.m("java/lang/management/MemoryMXBean.getHeapMemoryUsage:()Ljava/lang/management/MemoryUsage;");
+    uint16_t mMuCom = cw.m("java/lang/management/MemoryUsage.getCommitted:()J");
+    uint16_t mMuMax = cw.m("java/lang/management/MemoryUsage.getMax:()J");
+    // WatchService refs
+    uint16_t mFsDef = cw.m("java/nio/file/FileSystems.getDefault:()Ljava/nio/file/FileSystem;");
+    uint16_t mFsWs = cw.m("java/nio/file/FileSystem.newWatchService:()Ljava/nio/file/WatchService;");
+    uint16_t cWkKind = cw.addClass("java/nio/file/WatchEvent$Kind");
+    uint16_t fEvCreate = cw.f("java/nio/file/StandardWatchEventKinds.ENTRY_CREATE:Ljava/nio/file/WatchEvent$Kind;");
+    uint16_t fEvModify = cw.f("java/nio/file/StandardWatchEventKinds.ENTRY_MODIFY:Ljava/nio/file/WatchEvent$Kind;");
+    uint16_t fEvDelete = cw.f("java/nio/file/StandardWatchEventKinds.ENTRY_DELETE:Ljava/nio/file/WatchEvent$Kind;");
+    uint16_t fTuMs = cw.f("java/util/concurrent/TimeUnit.MILLISECONDS:Ljava/util/concurrent/TimeUnit;");
+    uint16_t mPathReg = cw.m("java/nio/file/Path.register:(Ljava/nio/file/WatchService;[Ljava/nio/file/WatchEvent$Kind;)Ljava/nio/file/WatchKey;");
+    uint16_t mPathRes = cw.m("java/nio/file/Path.resolve:(Ljava/lang/String;)Ljava/nio/file/Path;");
+    uint16_t mFilesWs = cw.m("java/nio/file/Files.writeString:(Ljava/nio/file/Path;Ljava/lang/CharSequence;[Ljava/nio/file/OpenOption;)Ljava/nio/file/Path;");
+    uint16_t mFilesDel = cw.m("java/nio/file/Files.delete:(Ljava/nio/file/Path;)V");
+    uint16_t mWsPoll = cw.m("java/nio/file/WatchService.poll:(JLjava/util/concurrent/TimeUnit;)Ljava/nio/file/WatchKey;");
+    uint16_t mWsClose = cw.m("java/nio/file/WatchService.close:()V");
+    uint16_t mWkPoll = cw.m("java/nio/file/WatchKey.pollEvents:()Ljava/util/List;");
+    uint16_t mWkReset = cw.m("java/nio/file/WatchKey.reset:()Z");
+    uint16_t mListSz = cw.im("java/util/List.size:()I");
+    uint16_t mListGet = cw.im("java/util/List.get:(I)Ljava/lang/Object;");
+    uint16_t cWev = cw.addClass("java/nio/file/WatchEvent");
+    uint16_t mWevKind = cw.m("java/nio/file/WatchEvent.kind:()Ljava/nio/file/WatchEvent$Kind;");
+    // ObjectIO refs
+    uint16_t cSer6 = cw.addClass("Core6Ser");
+    uint16_t mSer6Init = cw.m("Core6Ser.<init>:()V");
+    uint16_t fSerKeep = cw.f("Core6Ser.keep:I");
+    uint16_t fSerSec = cw.f("Core6Ser.secret:I");
+    uint16_t fSerIa = cw.f("Core6Ser.ia:[I");
+    uint16_t fSerDa = cw.f("Core6Ser.da:[D");
+    uint16_t fSerZa = cw.f("Core6Ser.za:[Z");
+    uint16_t cBaos = cw.addClass("java/io/ByteArrayOutputStream");
+    uint16_t mBaosInit = cw.m("java/io/ByteArrayOutputStream.<init>:()V");
+    uint16_t mBaosBytes = cw.m("java/io/ByteArrayOutputStream.toByteArray:()[B");
+    uint16_t cBais = cw.addClass("java/io/ByteArrayInputStream");
+    uint16_t mBaisInit = cw.m("java/io/ByteArrayInputStream.<init>:([B)V");
+    uint16_t cOos = cw.addClass("java/io/ObjectOutputStream");
+    uint16_t mOosInit = cw.m("java/io/ObjectOutputStream.<init>:(Ljava/io/OutputStream;)V");
+    uint16_t mOosWr = cw.m("java/io/ObjectOutputStream.writeObject:(Ljava/lang/Object;)V");
+    uint16_t cOis = cw.addClass("java/io/ObjectInputStream");
+    uint16_t mOisInit = cw.m("java/io/ObjectInputStream.<init>:(Ljava/io/InputStream;)V");
+    uint16_t mOisRd = cw.m("java/io/ObjectInputStream.readObject:()Ljava/lang/Object;");
+    uint16_t kD314 = cw.addDouble(3.14);
+
+    // String constants
+    uint16_t sDig = cw.addString("\\d+");
+    uint16_t sWord = cw.addString("[a-z]+");
+    uint16_t sMatIn = cw.addString("a12b34c5");
+    uint16_t sMatAll = cw.addString("a[12]b[34]c[5]");
+    uint16_t sMat1st = cw.addString("a[12]b34c5");
+    uint16_t sQrIn = cw.addString("$1\\a");
+    uint16_t sQrOut = cw.addString("\\$1\\\\a");
+    uint16_t sFooBar = cw.addString("foobar");
+    uint16_t sFoo = cw.addString("foo");
+    uint16_t sTokIn = cw.addString("a,b;c");
+    uint16_t sTokDel = cw.addString(",;");
+    uint16_t sComma = cw.addString(",");
+    uint16_t sCrlf = cw.addString("\r\n");
+    uint16_t sJavaStr = cw.addString("java.lang.String");
+    std::string wsDir = "tmp/rivr-ws-" + std::to_string((long)getpid());
+    std::string fPath = "tmp/rivr-f6-" + std::to_string((long)getpid()) + ".tmp";
+    uint16_t sWsDir = cw.addString(wsDir.c_str());
+    uint16_t sWsFile = cw.addString("hello.txt");
+    uint16_t sHi1 = cw.addString("hi");
+    uint16_t sHi2 = cw.addString("hello world");
+    uint16_t sFPath = cw.addString(fPath.c_str());
+
+    // testBitSet() -> 63
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // score = loc0
+      c.newObj(cBs, mBsInit);
+      c.u1(0x4c);  // loc1 = bs
+      // set(1), set(5, 9), set(6, 8, false) -> bits {1, 5, 8}; flip(8, 10) -> {1, 5, 9}
+      c.put({0x2b, 0x04});
+      c.iv(mBsSet1);
+      c.put({0x2b, 0x08, 0x10, 9});
+      c.iv(mBsSet2);
+      c.put({0x2b, 0x10, 6, 0x10, 8, 0x03});
+      c.iv(mBsSet3);
+      c.put({0x2b, 0x10, 8, 0x10, 10});
+      c.iv(mBsFlip2);
+      // bit 1: card==3, len==10, prevSet(8)==5, prevClr(9)==8
+      c.u1(0x2b);
+      c.iv(mBsCard);
+      c.u1(0x2b);
+      c.iv(mBsLen);
+      c.put({0x60, 0x2b, 0x10, 8});
+      c.iv(mBsPrevSet);
+      c.put({0x60, 0x2b, 0x10, 9});
+      c.iv(mBsPrevClr);
+      c.put({0x60, 0x10, 26});  // 3+10+5+8 = 26
+      c.condBit(0, 0xa0, 1);
+      // bit 2: stream().sum() == 1 + 5 + 9 == 15
+      c.u1(0x2b);
+      c.iv(mBsStream);
+      c.op2(0xb9, mIsSum);
+      c.put({1, 0, 0x10, 15});
+      c.condBit(0, 0xa0, 2);
+      // bit 4: get(4, 10) slice has bits {1, 5} -> sum == 6
+      c.put({0x2b, 0x07, 0x10, 10});
+      c.iv(mBsGet2);
+      c.iv(mBsStream);
+      c.op2(0xb9, mIsSum);
+      c.put({1, 0, 0x10, 6});
+      c.condBit(0, 0xa0, 4);
+      // bit 8: valueOf(toLongArray()).equals(bs) && hashCode matches
+      c.u1(0x2b);
+      c.iv(mBsToLong);
+      c.is(mBsValLong);
+      c.put({0x59, 0x2b});
+      c.iv(mBsEq);
+      c.u1(0x5f);
+      c.iv(mBsHash);
+      c.u1(0x2b);
+      c.iv(mBsHash);
+      c.u1(0x64);           // 0 if equal hashes
+      c.put({0x64, 0x04});  // 1 - 0 == 1
+      c.condBit(0, 0xa0, 8);
+      // bit 16: valueOf(toByteArray()).equals(bs)
+      c.u1(0x2b);
+      c.iv(mBsToByte);
+      c.is(mBsValByte);
+      c.u1(0x2b);
+      c.iv(mBsEq);
+      c.condBit(0, 0x99, 16);
+      // bit 32: clone() is equal and independent
+      c.u1(0x2b);
+      c.iv(mBsClone);
+      c.op2(0xc0, cBs);
+      c.put({0x4d, 0x2c, 0x2b});
+      c.iv(mBsEq);  // 1
+      c.put({0x2c, 0x10, 20});
+      c.iv(mBsSet1);
+      c.put({0x2c, 0x2b});
+      c.iv(mBsEq);  // 0 (independent!)
+      c.put({0x64, 0x04});
+      c.condBit(0, 0xa0, 32);
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testBitSet", "()I", 6, 4, c);
+    }
+
+    // testMatcherMisc() -> 255 (Matcher Java 9+, ClassValue, StringTokenizer, Base64 MIME, File, ManagementFactory, ObjectIO)
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // score = loc0
+      // bit 1: Matcher results().count()==3, replaceAll(Fn), replaceFirst(Fn), quoteReplacement
+      c.ldc(sDig);
+      c.is(mPatComp);
+      c.ldc(sMatIn);
+      c.iv(mPatMat);
+      c.put({0x4c, 0x2b});  // loc1 = matcher
+      c.iv(mMatRes);
+      c.op2(0xb9, mStCnt);
+      c.put({1, 0, 0x88});  // 3
+      c.u1(0x2b);
+      c.newObj(cMrFn, mMrFnInit);
+      c.iv(mMatRepAllFn);
+      c.ldc(sMatAll);
+      c.iv(mStrEq);
+      c.put({0x60, 0x2b});  // +1 = 4
+      c.newObj(cMrFn, mMrFnInit);
+      c.iv(mMatRep1Fn);
+      c.ldc(sMat1st);
+      c.iv(mStrEq);
+      c.u1(0x60);  // +1 = 5
+      c.ldc(sQrIn);
+      c.is(mMatQr);
+      c.ldc(sQrOut);
+      c.iv(mStrEq);
+      c.put({0x60, 0x10, 6});
+      c.condBit(0, 0xa0, 1);
+
+      // bit 2: Matcher region(3, 6), regionStart()==3, regionEnd()==6, usePattern([a-z]+), lookingAt(), hitEnd()
+      c.put({0x2b, 0x06, 0x10, 6});
+      c.iv(mMatReg);
+      c.u1(0x57);
+      c.u1(0x2b);
+      c.iv(mMatRegS);  // 3
+      c.u1(0x2b);
+      c.iv(mMatRegE);  // 6 -> 9
+      c.put({0x60, 0x2b});
+      c.ldc(sWord);
+      c.is(mPatComp);
+      c.iv(mMatUseP);
+      c.u1(0x57);
+      c.u1(0x2b);
+      c.iv(mMatLook);  // "b34" starts with 'b' -> true (1) -> 10
+      c.u1(0x60);
+      c.ldc(sFooBar);
+      c.is(mPatComp);
+      c.ldc(sFoo);
+      c.iv(mPatMat);
+      c.put({0x59});
+      c.iv(mMatFind);  // false (0)
+      c.put({0x5f});
+      c.iv(mMatHit);           // hitEnd() == true (1)
+      c.put({0x64, 0x10, 9});  // 10 - (0 - 1)? wait: stack has [10, find(0), hit(1)] -> 0 - 1 = -1 -> let's swap cleanly:
+      c.b.pop_back();
+      c.b.pop_back();
+      c.b.pop_back();                 // remove 0x64, 0x10, 9
+      c.put({0x60, 0x60, 0x10, 11});  // 10 + 0 + 1 == 11
+      c.condBit(0, 0xa0, 2);
+
+      // bit 4: ClassValue caches on 2nd get, recomputes after remove
+      c.put({0x03});
+      c.op2(0xb3, fCvCalls);  // reset static counter for interp + JIT runs
+      c.newObj(cCv, mCvInit);
+      c.put({0x4c, 0x2b});
+      c.ldc(cStr);
+      c.iv(mCvGet);
+      c.ldc(sJavaStr);
+      c.iv(mStrEq);  // 1
+      c.u1(0x2b);
+      c.ldc(cStr);
+      c.iv(mCvGet);
+      c.u1(0x57);
+      c.op2(0xb2, fCvCalls);  // 1 (cached!)
+      c.put({0x60, 0x2b});    // 2
+      c.ldc(cStr);
+      c.iv(mCvRem);
+      c.u1(0x2b);
+      c.ldc(cStr);
+      c.iv(mCvGet);
+      c.u1(0x57);
+      c.op2(0xb2, fCvCalls);  // 2 (recomputed!)
+      c.put({0x60, 0x07});    // 4
+      c.condBit(0, 0xa0, 4);
+
+      // bit 8: StringTokenizer with retDelims=true -> countTokens==5, 2nd token==","
+      c.op2(0xbb, cStok);
+      c.u1(0x59);
+      c.ldc(sTokIn);
+      c.ldc(sTokDel);
+      c.u1(0x04);
+      c.isp(mStokInit);
+      c.put({0x4c, 0x2b});
+      c.iv(mStokCnt);  // 5
+      c.u1(0x2b);
+      c.iv(mStokNext);
+      c.put({0x57, 0x2b});
+      c.iv(mStokNext);
+      c.ldc(sComma);
+      c.iv(mStrEq);  // 1
+      c.put({0x60, 0x10, 6});
+      c.condBit(0, 0xa0, 8);
+
+      // bit 16: Base64 MIME 76-char CRLF wrap & decode round-trip
+      c.put({0x10, 80, 0xbc, 8, 0x4c});  // loc1 = new byte[80]
+      c.put({0x03, 0x3d});               // i = 0 (loc2)
+      size_t b64H = c.b.size();
+      c.put({0x1c, 0x10, 80});
+      size_t b64E = c.br(0xa2);
+      c.put({0x2b, 0x1c, 0x1c, 0x54, 0x84, 2, 1});
+      size_t b64B = c.br(0xa7);
+      c.patchBr(b64B, b64H);
+      c.patchBrHere(b64E);
+      c.is(mB64MimeE);
+      c.u1(0x2b);
+      c.iv(mB64EncS);
+      c.put({0x4e, 0x2d});  // loc3 = encoded MIME string
+      c.ldc(sCrlf);
+      c.iv(mStrIdx);  // MUST be 76!
+      c.is(mB64MimeD);
+      c.u1(0x2d);
+      c.iv(mB64DecS);
+      c.put({0x59, 0xbe, 0x60, 0x5f, 0x10, 79, 0x33, 0x60});  // 76 + 80 + 79 = 235? wait: stack [76, dec, 80] -> swap wrong, store in loc3
+      c.b.resize(c.b.size() - 8);
+      c.put({0x4e, 0x2d, 0xbe, 0x60, 0x2d, 0x10, 79, 0x33, 0x60, 0x11, 0, 235});  // 76 + 80 + 79 == 235
+      c.condBit(0, 0xa0, 16);
+
+      // bit 32: File (createNewFile, getCanonicalPath, toPath, setExecutable/canExecute, setReadable/setWritable, listRoots, delete)
+      c.op2(0xbb, cFile);
+      c.u1(0x59);
+      c.ldc(sFPath);
+      c.isp(mFileInit);
+      c.put({0x4c, 0x2b});
+      c.iv(mFileDel);
+      c.put({0x57, 0x2b});
+      c.iv(mFileCnf);  // 1
+      c.u1(0x2b);
+      c.iv(mFileCanP);
+      c.put({0x57, 0x2b});
+      c.iv(mFileToP);
+      c.put({0x57, 0x2b, 0x04});
+      c.iv(mFileSetX);
+      c.put({0x57, 0x2b});
+      c.iv(mFileCanX);  // 1 -> 2
+      c.put({0x60, 0x2b, 0x04});
+      c.iv(mFileSetR);
+      c.put({0x57, 0x2b, 0x04});
+      c.iv(mFileSetW);
+      c.u1(0x60);  // +1 = 3
+      c.is(mFileRoots);
+      c.put({0xbe, 0x60, 0x2b});  // +1 = 4
+      c.iv(mFileDel);             // +1 = 5
+      c.put({0x60, 0x08});
+      c.condBit(0, 0xa0, 32);
+
+      // bit 64: ManagementFactory (pid > 0, name contains '@', uptime >= 0, heap committed > 0, max >= committed)
+      c.is(mMfRt);
+      c.put({0x4c, 0x2b});
+      c.iv(mRtPid);
+      c.put({0x09, 0x94});  // 1 if pid > 0
+      c.u1(0x2b);
+      c.iv(mRtNm);
+      c.put({0x10, '@'});
+      c.iv(mStrIdxC);                                     // > 0
+      c.put({0x9e, 0, 7, 0x04, 0xa7, 0, 4, 0x03, 0x60});  // +1 = 2
+      c.u1(0x2b);
+      c.iv(mRtUp);
+      c.put({0x09, 0x94});                                // >= 0
+      c.put({0x9b, 0, 7, 0x04, 0xa7, 0, 4, 0x03, 0x60});  // +1 = 3
+      c.is(mMfMem);
+      c.iv(mMemHeap);
+      c.put({0x4d, 0x2c});
+      c.iv(mMuCom);
+      c.put({0x09, 0x94, 0x60});  // +1 = 4
+      c.u1(0x2c);
+      c.iv(mMuMax);
+      c.u1(0x2c);
+      c.iv(mMuCom);
+      c.put({0x94, 0x9b, 0, 7, 0x04, 0xa7, 0, 4, 0x03, 0x60, 0x08});  // 5
+      c.condBit(0, 0xa0, 64);
+
+      // bit 128: ObjectIO primitive arrays (int[], double[], boolean[]) + transient field skipped (== 0)
+      c.newObj(cSer6, mSer6Init);
+      c.put({0x4c, 0x2b, 0x10, 42});
+      c.pf(fSerKeep);
+      c.put({0x2b, 0x10, 99});
+      c.pf(fSerSec);
+      c.put({0x2b, 0x05, 0xbc, 10, 0x59, 0x03, 0x10, 7, 0x4f, 0x59, 0x04, 0x10, 13, 0x4f});
+      c.pf(fSerIa);
+      c.put({0x2b, 0x04, 0xbc, 7, 0x59, 0x03});
+      c.op2(0x14, kD314);
+      c.u1(0x52);
+      c.pf(fSerDa);
+      c.put({0x2b, 0x05, 0xbc, 4, 0x59, 0x03, 0x04, 0x54, 0x59, 0x04, 0x03, 0x54});
+      c.pf(fSerZa);
+      c.newObj(cBaos, mBaosInit);
+      c.u1(0x4d);  // loc2 = baos
+      c.op2(0xbb, cOos);
+      c.put({0x59, 0x2c});
+      c.isp(mOosInit);
+      c.u1(0x2b);
+      c.iv(mOosWr);
+      c.op2(0xbb, cOis);
+      c.u1(0x59);
+      c.op2(0xbb, cBais);
+      c.put({0x59, 0x2c});
+      c.iv(mBaosBytes);
+      c.isp(mBaisInit);
+      c.isp(mOisInit);
+      c.iv(mOisRd);
+      c.op2(0xc0, cSer6);
+      c.put({0x4e, 0x2d});  // loc3 = restored
+      c.gf(fSerKeep);       // 42
+      c.u1(0x2d);
+      c.gf(fSerSec);  // 0 (transient skipped!)
+      c.put({0x60, 0x2d});
+      c.gf(fSerIa);
+      c.put({0x04, 0x2e, 0x60, 0x2d});  // +13 = 55
+      c.gf(fSerDa);
+      c.put({0x03, 0x31, 0x8e, 0x60, 0x2d});  // +3 = 58
+      c.gf(fSerZa);
+      c.put({0x03, 0x33, 0x60, 0x10, 59});  // +1 = 59
+      c.condBit(0, 0xa0, 128);
+
+      c.put({0x1a, 0xac});
+      cw.addMethod(0x0009, "testMatcherMisc", "()I", 8, 6, c);
+    }
+
+    // testWatchService() -> 7 (Linux inotify: ENTRY_CREATE | ENTRY_MODIFY | ENTRY_DELETE)
+    {
+      ByteBuf c;
+      c.put({0x03, 0x3b});  // score = loc0
+      c.op2(0xbb, cFile);
+      c.u1(0x59);
+      c.ldc(sWsDir);
+      c.isp(mFileInit);
+      c.put({0x4c, 0x2b});  // loc1 = dirFile
+      c.iv(mFileMkdir);
+      c.put({0x57, 0x2b});
+      c.iv(mFileToP);
+      c.u1(0x4d);  // loc2 = dirPath
+      c.is(mFsDef);
+      c.iv(mFsWs);
+      c.u1(0x4e);  // loc3 = ws
+      // register(ws, new WatchEvent.Kind[]{ENTRY_CREATE, ENTRY_MODIFY, ENTRY_DELETE})
+      c.put({0x2c, 0x2d, 0x06});
+      c.op2(0xbd, cWkKind);
+      c.put({0x59, 0x03});
+      c.op2(0xb2, fEvCreate);
+      c.put({0x53, 0x59, 0x04});
+      c.op2(0xb2, fEvModify);
+      c.put({0x53, 0x59, 0x05});
+      c.op2(0xb2, fEvDelete);
+      c.u1(0x53);
+      c.iv(mPathReg);
+      c.u1(0x57);
+      // loc4 = dirPath.resolve("hello.txt")
+      c.u1(0x2c);
+      c.ldc(sWsFile);
+      c.iv(mPathRes);
+      c.put({0x3a, 4});
+
+      auto pollAndScan = [&](uint16_t wantKindField, int32_t bit) {
+        c.put({0x2d, 0x11, 0x01, 0xf4, 0x85});  // 500L
+        c.op2(0xb2, fTuMs);
+        c.iv(mWsPoll);
+        c.put({0x3a, 5, 0x19, 5});  // loc5 = key
+        size_t nullK = c.br(0xc6);
+        c.put({0x19, 5});
+        c.iv(mWkPoll);
+        c.put({0x3a, 6, 0x03, 0x36, 7});  // loc6 = list, loc7 = i
+        size_t lh = c.b.size();
+        c.put({0x15, 7, 0x19, 6});
+        c.op2(0xb9, mListSz);
+        c.put({1, 0});
+        size_t le = c.br(0xa2);
+        c.put({0x19, 6, 0x15, 7});
+        c.op2(0xb9, mListGet);
+        c.put({2, 0});
+        c.op2(0xc0, cWev);
+        c.iv(mWevKind);
+        c.op2(0xb2, wantKindField);
+        c.condBit(0, 0xa6, bit);
+        c.put({0x84, 7, 1});
+        size_t lb = c.br(0xa7);
+        c.patchBr(lb, lh);
+        c.patchBrHere(le);
+        c.put({0x19, 5});
+        c.iv(mWkReset);
+        c.u1(0x57);
+        c.patchBrHere(nullK);
+      };
+
+      // 1) CREATE
+      c.put({0x19, 4});
+      c.ldc(sHi1);
+      c.u1(0x01);
+      c.is(mFilesWs);
+      c.u1(0x57);
+      pollAndScan(fEvCreate, 1);
+      // 2) MODIFY
+      c.put({0x19, 4});
+      c.ldc(sHi2);
+      c.u1(0x01);
+      c.is(mFilesWs);
+      c.u1(0x57);
+      pollAndScan(fEvModify, 2);
+      // 3) DELETE
+      c.put({0x19, 4});
+      c.is(mFilesDel);
+      pollAndScan(fEvDelete, 4);
+      // close ws & remove temp dir
+      c.u1(0x2d);
+      c.iv(mWsClose);
+      c.u1(0x2b);
+      c.iv(mFileDel);
+      c.put({0x57, 0x1a, 0xac});
+      cw.addMethod(0x0009, "testWatchService", "()I", 8, 9, c);
+    }
+
+    if (!cw.loadInto(rt))
+      return fprintf(stderr, "FAIL Core6StdlibTest load\n"), 1;
+    JvmJit jit;
+    if (!jit.compile(rt, verifyIr, dumpIr))
+      return fprintf(stderr, "FAIL Core6StdlibTest JIT compile\n"), 1;
+    JClass* tc = rt.findClass("Core6StdlibTest");
+    if (!runBoth(rt, tc, "testBitSet", "()I", {}, 63))
+      return 1;
+    if (!runBoth(rt, tc, "testMatcherMisc", "()I", {}, 255))
+      return 1;
+    if (!runBoth(rt, tc, "testWatchService", "()I", {}, 7))
+      return 1;
+    gHeap.freeAll();
+  }
+
+  return 0;
+}
+
 __attribute__((noinline, cold)) static int runSelfTest(bool bench, bool verifyIr, bool dumpIr) {
   JvmRuntime rt;
   initRuntimeStreams(rt);
@@ -11873,6 +13167,9 @@ __attribute__((noinline, cold)) static int runSelfTest(bool bench, bool verifyIr
     if (runJvmCore5Tests(verifyIr, dumpIr) != 0)
       return 1;
     printf("CORE 5 TESTS PASSED (OpenSSL TLS/HTTPS SSLContext/SSLSocket/SSLServerSocket/HttpsURLConnection/HttpClient, UDP DatagramSocket/DatagramPacket/DatagramChannel, NetworkInterface, FileChannel lock/transferTo/transferFrom/MappedByteBuffer, full Formatter/String.format, Spliterator/Timer/Locale/Currency/Collator/BreakIterator/HexFormat, ForkJoinPool+RecursiveTask/Phaser/Exchanger/SynchronousQueue/PriorityBlockingQueue/ThreadLocalRandom, String Java 11-21, ProcessHandle/StackWalker/ScopedValue, PBKDF2 SecretKeyFactory/KeyFactory/MessageDigest.isEqual)\n");
+    if (runJvmCore6Tests(verifyIr, dumpIr) != 0)
+      return 1;
+    printf("CORE 6 & CORRECTNESS TESTS PASSED (MIN_VALUE/-1, f2i/f2l/d2i/d2l NaN+saturation, fcmp/dcmp NaN, shift masking, wide>=256, array covariance/Cloneable/Serializable/NegativeArraySize, FieldPromo null-flush + ValidatedDistinctRefArr, <clinit> ExceptionInInitializerError, WatchService/inotify, BitSet, Matcher Java 9+, ClassValue, StringTokenizer, Base64 MIME, File, ManagementFactory, ObjectIO prim arrays+transient)\n");
   }
   return 0;
 }
