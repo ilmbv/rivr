@@ -566,8 +566,8 @@ writable directory on each filesystem in turn.
 
 ### Running the remaining system tools on krnl
 
-- `losetup` uses krnl's `kLoop` operation and lists devices through
-  `/dev/loop-control`. As root, use `losetup -f` to find a free name,
+- `losetup` controls krnl's `loop-srv` through `/dev/loop.ctl`.
+  As root, use `losetup -f` to find a free name,
   `losetup -r /dev/loop0 image` to attach an image read-only and
   `losetup -d /dev/loop0` to detach it after closing the device.
   `-o` sets a byte offset. The file size must fit the 32-bit krnl
@@ -584,7 +584,10 @@ writable directory on each filesystem in turn.
   A bind of `/` also routes paths below `/proc` and `/dev` through the alias.
 - `mount -t ext2 /dev/loop0 DIR` and `umount DIR` use init's volume
   service. The mount point must exist. Use `-r` for read-only access.
-  `lsblk`, `blkid` and `findmnt` inspect devices, signatures and mounts.
+  For a regular image use `mount -o loop -t ext2 image DIR` or
+  `mount -r image DIR`. Init releases its loop device on unmount.
+  `lsblk` and `blkid` discover loop partitions through `.parts` listings.
+  `findmnt` reports mounts.
   `fsck.ext2 [-n|-y] DEVICE` checks classic ext2. The default and `-n` are
   read-only. On an offline image or unmounted device, `-y` follows direct
   and up to three levels of indirect pointers to rebuild block allocation
@@ -596,9 +599,9 @@ writable directory on each filesystem in turn.
   space prevent writes. Indexed directories and external attribute blocks are
   unsupported. It validates all groups before writing, flushes and rescans.
   Back up first and keep other writers away. Rollback is best effort and
-  cannot cover power loss. On krnl, regular image repair requires the
-  `kLoopBacking` query. It recognizes an attached image after renames and
-  through hard links, independently of the path shown by `losetup -a`.
+  cannot cover power loss. On krnl, regular image repair locks the file
+  and checks its filesystem and inode against `/dev/loop.ids`. This covers
+  renames and hard links. A missing or incompatible listing stops repair.
   Exit codes are 0 (consistent), 1 (repaired), 4 (uncorrected), 8 (unsupported
   format or operational error) and 16 (usage).
 - `groups` shares account resolution with `id`. `tty` uses the descriptor
@@ -675,8 +678,9 @@ conversions, `xargs` parsing and child status, text filters, sorting,
 file copies and dangling symbolic links. The `printf` utility applies
 `%b` precision to the bytes after escape expansion, including embedded
 NUL bytes, and pads the resulting field to the requested width.
-`uniq -c` writes the decimal count without leading spaces, followed by
-one space and the original line, as specified by POSIX.
+`uniq -c` follows GNU uniq and right-aligns the count in a field at least
+seven characters wide, followed by one space and the original line.
+The two POSIX checks for unpadded counts record this as `XFAIL`.
 The host runner also keeps a pipe open to check that `cat -u` writes
 promptly and `xargs -E` stops at the logical end of input.
 On krnl, `cases.sh` runs with the utility directory, shell path and
