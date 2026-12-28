@@ -60,6 +60,11 @@ static bool pgoSyscalls(const IRModule& M, i64& sysOpenAt, i64& sysWrite, i64& s
     sysWrite = 4;
     sysClose = 6;
     return true;
+  case CC_AVR32:
+    sysOpenAt = 243;
+    sysWrite = 4;
+    sysClose = 6;
+    return true;
   default: return false;
   }
 }

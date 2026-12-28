@@ -383,6 +383,7 @@ Target* targetSH4();
 Target* targetI860();
 Target* targetHPPA64();
 Target* targetAVR();
+Target* targetAVR32();
 Target* targetBFIN();
 Target* targetBPF();
 Target* targetBPFEB();

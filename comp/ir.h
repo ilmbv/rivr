@@ -518,7 +518,8 @@ enum CallConv : u8 { CC_SYSV_X64,
                      CC_MS_X64,
                      CC_ILP32D,
                      CC_ILP32F,
-                     CC_ILP32 };
+                     CC_ILP32,
+                     CC_AVR32 };
 
 struct FuncArena {
   Slab<Inst, 16, 64> insts;

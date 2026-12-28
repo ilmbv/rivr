@@ -8,7 +8,7 @@ CXXFLAGS ?= -O2 -g
 # and without fused multiply-add, and with it the code it writes
 RIVR_BASE_CXXFLAGS := $(CXXFLAGS) -I. -Icomp -std=c++17 -Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-asynchronous-unwind-tables -ffp-contract=off
 
-ALL_BACKENDS := alpha arm arm32 avr bfin bpf hppa i860 ia64 m68k mips ppc riscv sh sparc x86
+ALL_BACKENDS := alpha arm arm32 avr avr32 bfin bpf hppa i860 ia64 m68k mips ppc riscv sh sparc x86
 BACKENDS ?= $(ALL_BACKENDS)
 RIVR_CXXFLAGS := $(RIVR_BASE_CXXFLAGS) $(addprefix -DRIVR_BACKEND_,$(shell echo $(BACKENDS) | tr a-z A-Z))
 

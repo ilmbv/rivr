@@ -1615,6 +1615,11 @@ static const auto& targetRegistry() {
 #else
       {"avr", "avr", nullptr},
 #endif
+#ifdef RIVR_BACKEND_AVR32
+      {"avr32", "avr32", targetAVR32},
+#else
+      {"avr32", "avr32", nullptr},
+#endif
 #ifdef RIVR_BACKEND_BFIN
       {"bfin", "bfin", targetBFIN},
 #else

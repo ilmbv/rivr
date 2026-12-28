@@ -2417,6 +2417,10 @@ void cPredefine(const Target& T, StrBuf& out, u32 cStd, bool cxx, u32 cxxStd) {
     if (!T.macho)
       def(T.bigEndian ? "_BIG_ENDIAN" : "_LITTLE_ENDIAN");
   }
+  if (isTarget("avr32")) {
+    def("__avr32__"), def("__AVR32__"), def("__AVR32_AP7000__");
+    def("__BIG_ENDIAN__");
+  }
   if (cUnsignedChar(T))
     def("__CHAR_UNSIGNED__");
 }
@@ -2437,7 +2441,8 @@ LongDouble cLongDouble(const Target& T) {
   case CC_O32:
   case CC_PA32:
   case CC_SH4:
-  case CC_BPF: return {64, 0};
+  case CC_BPF:
+  case CC_AVR32: return {64, 0};
   case CC_AAPCS64: return {(u8)(T.macho ? 64 : 128), 0};
   default: return {128, 0};
   }

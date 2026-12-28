@@ -326,6 +326,7 @@ objects link with `ld -m elf32_x86_64`.
 | `i860` | Intel i860XR (pipelined FP, dual-instruction mode, 2-lane FP SIMD) | ELF32, `.o` |
 | `bfin` | Analog Devices Blackfin (ADSP-BF5xx, `LSETUP`, 2×16-bit DSP SIMD, soft-float) | ELF32, `.o` |
 | `avr` | 8-bit AVR (ATmega2560, 16-bit words, Harvard `dataVA`, freestanding PoC) | ELF32, `.o` |
+| `avr32` | Atmel AVR32 (AP7000 / AVR32A, 16/32-bit big-endian Linux ABI, soft-float) | ELF32, `.o` |
 | `bpf` / `bpfel` / `bpfeb` | eBPF LE (`bpf` aliases `bpfel`) or BE, optional `v4`, `kernel` | ELF64, `.o` |
 
 Backends that supply runtime helpers declare which generic operations

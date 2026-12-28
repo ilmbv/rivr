@@ -106,8 +106,9 @@ constexpr CCDesc ccDesc[] = {
     {8, 8, 8, 8, SK_ST, 0, 0, 1},        // CC_ILP32D
     {8, 8, 8, 8, SK_ST, 0, 0, 1},        // CC_ILP32F
     {8, 0, 8, 0, SK_ST, 0, 0, 1},        // CC_ILP32
+    {5, 0, 5, 0, SK_ST, 0, 0, 1},        // CC_AVR32
 };
-static_assert(countof(ccDesc) == CC_ILP32 + 1, "ccDesc size");
+static_assert(countof(ccDesc) == CC_AVR32 + 1, "ccDesc size");
 
 // System V x86-64 ABI 3.5.7, AAPCS64 appendix B, System V PowerPC ABI 6-6
 constexpr VaDesc vaX64 = {{{6, 8, 0, IT_W}, {8, 16, 48, IT_F64}}, 176, 0, false, false, "__va_list_tag", {{"gp_offset", 4, false, VA_INTS, 8, 0}, {"fp_offset", 4, false, VA_FLOATS, 16, 48}, {"overflow_arg_area", 0, false, VA_STACK, 0, 0}, {"reg_save_area", 0, false, VA_SAVED, 0, 0}}};
@@ -706,6 +707,18 @@ struct Abi {
       for (u32 k = 0; k < p.pieces.n; k++)
         slot(g++, 3, false, 0, 4);
       return;
+    case CC_AVR32:
+      if (!a.size || a.size > 8) {
+        indirect(p);
+        return;
+      }
+      imageWords(a, p, 4, true);
+      for (u32 k = 0; k < p.pieces.n; k++)
+        if (g < 5)
+          loc(sig.locs, false, false, g++, 0);
+        else
+          stackSlot(4, false);
+      return;
     case CC_BPF:
       if (!a.size || a.size > 8) {
         indirect(p);
@@ -1023,6 +1036,26 @@ struct Abi {
         g += 2;
       } else
         slot(g++, 3, false, 0, 4);
+      return;
+    case CC_AVR32:
+      if (fp)
+        x.ty = ty == IT_F32 || ty == IT_F16 ? (u8)IT_W : (u8)IT_I64;
+      p.pieces.push(x);
+      if (x.ty == IT_I64) {
+        if (g + 2 <= 5) {
+          loc(sig.locs, false, false, g + 1, 0);
+          loc(sig.locs, false, false, g, 0);
+          g += 2;
+        } else {
+          g = 5;
+          loc(sig.locs, true, false, 0, (i32)st + 4);
+          loc(sig.locs, true, false, 0, (i32)st);
+          st += 8;
+        }
+      } else if (g < 5)
+        loc(sig.locs, false, false, g++, 0);
+      else
+        stackSlot(4, false);
       return;
     case CC_BPF:
       if (fp)
@@ -1355,6 +1388,7 @@ struct Abi {
       avrImage(a.size, p);
       return true;
     case CC_BFIN:
+    case CC_AVR32:
       if (!a.size || a.size > 8)
         return false;
       imageWords(a, p, 4, true);
