@@ -2258,21 +2258,29 @@ Working end to end on all targets:
     cache, slot-indexed TBAA, integer-domain `OP_MOD`/`OP_DIV`, inline bump
     `LuaTable` allocation, speculative side-exit deoptimization `hostDeopt`,
     monomorphic `ElemIC` specialization, lazy host declarations, `OP_FORLOOP`/
-    `OP_JMP` OSR with TBAA, `liveMask` in `hostDeopt`, 1-level self-recursion
-    peeling `peelSelfCalls`, BFS-prefetch iterative `markTable`, clean-chunk
-    `tblPool` sweep, `KnownTbl::numSlotsMask` & power-of-2 constant div/mod
-    strength reduction, and polymorphic ICs; `3.16 MB` `.text`). Passes 8
-    standard Lua benchmarks byte-for-byte against Lua 5.1.5, Lua 5.5.1, and
-    LuaJIT 2.1 with `--verify-ir` clean (**17.51x** Lua 5.1.5, **11.33x** Lua
-    5.5.1, **1.83x** LuaJIT 2.1 geomean, `16.0 ms` vs `29.2 ms`, **8/8**
-    faster than LuaJIT 2.1 incl. `binarytrees` 3.67x at `49.8 ms` and
-    `richards` 1.07x at `22.7 ms`, `make bench-lua`), passes **510/515** tests in upstream `LuaJIT-test-cleanup/test/test.lua` (100%
-    of functional `lang/`, `lib/` incl. `ffi`/`bit`, `opt/`, `trace/`, `bc/`
-    tests with `--verify-ir`; only 5 strict Lua-5.1 `lib/contents.lua` checks
-    fail for Lua 5.4 additions, vs 505/508 on LuaJIT 2.1), and matches MD5
-    byte-for-byte with `--verify-ir` on all **30/30** upstream
-    `LuaJIT-test-cleanup/bench/` benchmarks (with `k-nucleotide` 1.09x,
-    `meteor` 1.00x, `ray 9` 0.93x, `md5` 0.92x, `array3d` 0.68x).
+    `OP_JMP` OSR with TBAA, `liveMask` in `hostDeopt`, 2-level self-recursion
+    peeling `peelSelfCalls`, dual-stream 16-wide AVX-512 `trySpmdFor` +
+    multi-step early-exit unrolling + `sqPhi` square reuse (`mandelbrot` 5.10x
+    LJ), unseen `ElemIC` deopt + `osrEntries` cache + caller-local
+    `deoptFlagSlot` + `peelHotLoop` (`array3d` 1.16x LJ), native JIT stack-
+    overflow guard `guardRecDepth`, BFS-prefetch `gcMarkBuf` `markTable`,
+    clean-chunk `tblPool` sweep, `KnownTbl::numSlotsMask` & power-of-2 div/mod
+    strength reduction, `-0.0`/`NaN`/boundary/hook/sort/LHS-conflict/ephemeron
+    hardening, `string.buffer` zero-copy `reserve`/`commit`/`ref`/`free`,
+    `<=16B` SysV struct FFI callbacks, and polymorphic ICs; `3.25 MB` `.text`).
+    Passes 8 standard Lua benchmarks byte-for-byte against Lua 5.1.5, Lua
+    5.5.1, and LuaJIT 2.1 with `--verify-ir` clean (**18.06x** Lua 5.1.5,
+    **11.54x** Lua 5.5.1, **1.87x** LuaJIT 2.1 geomean, `15.5 ms` vs `29.0 ms`,
+    **8/8** faster than LuaJIT 2.1 incl. `mandelbrot` 5.10x at `8.1 ms`,
+    `binarytrees` 3.65x at `49.4 ms`, `fannkuchredux` 1.29x, `scimark` 1.18x,
+    and `richards` 1.07x, `make bench-lua`), passes **510/515** tests in
+    upstream `LuaJIT-test-cleanup/test/test.lua` (100% of functional `lang/`,
+    `lib/` incl. `ffi`/`bit`, `opt/`, `trace/`, `bc/` tests with `--verify-ir`;
+    only 5 strict Lua-5.1 `lib/contents.lua` checks fail for Lua 5.4
+    additions, vs 505/508 on LuaJIT 2.1), and matches MD5 byte-for-byte with
+    `--verify-ir` on all **30/30** upstream `LuaJIT-test-cleanup/bench/`
+    benchmarks (`array3d 300` 1.10x–1.16x, `k-nucleotide`, `meteor`, `ray 9`,
+    `md5`).
   - `examples/vm/jsjit.cc` (+ `examples/vm/js_node_tier1.h`) &
     `examples/vm/bench-js/`: ES6–ES2026 + Node.js Tier 1 + Web JavaScript VM
     (direct & indirect `eval()` with enclosing `Upval` scope & strictness,
@@ -2280,17 +2288,22 @@ Working end to end on all targets:
     13/13 `Reflect` & 13/13 `Proxy` traps + `Proxy.revocable`, all 15
     `Date.prototype.set*` mutators + core `Intl` (`NumberFormat`/
     `DateTimeFormat`/`Collator`/`PluralRules`/`ListFormat`/
-    `RelativeTimeFormat`/`Segmenter`), RegExp `/v` Unicode Sets (`&&`/`--`/
-    nested classes/`\q{...}`), inline modifiers `(?i:...)` & duplicate named
-    capture groups, resizable `ArrayBuffer`/`transfer` & growable
-    `SharedArrayBuffer`, `Atomics.wait`/`notify`/`waitAsync`/`pause`,
-    `Math.sumPrecise`, `Iterator.concat`, `Map`/`WeakMap.getOrInsert`/
-    `getOrInsertComputed`, `String.prototype.normalize` (UAX #15 + Hangul),
-    `Blob`/`File`/`FormData`, `CompressionStream`/`DecompressionStream`
-    (`vm_zlib.h`), Web Crypto `crypto.subtle` (`digest`/`generateKey`/
-    `importKey`/`exportKey`/`sign`/`verify`/`encrypt`/`decrypt`/PBKDF2 via
-    `vm_crypto.h` + `VmOpenSSLCrypto`), `DOMException`, `AbortSignal.any`/
-    `timeout`, `URL.canParse`/`URL.parse`, `Float16Array`/`DataView`
+    `RelativeTimeFormat`/`Segmenter`/`DisplayNames`/`DurationFormat`), RegExp
+    `/v` Unicode Sets (`&&`/`--`/nested classes/`\q{...}`), inline modifiers
+    `(?i:...)` & duplicate named capture groups, resizable `ArrayBuffer`/
+    `transfer` & growable `SharedArrayBuffer`, `Atomics.wait`/`notify`/
+    `waitAsync`/`pause`, `Math.sumPrecise`, `Iterator.concat`, `Map`/
+    `WeakMap.getOrInsert`/`getOrInsertComputed`, `String.prototype.normalize`
+    (UAX #15 + Hangul), `Blob`/`File`/`FormData`, `CompressionStream`/
+    `DecompressionStream` (`vm_zlib.h`), Web Crypto `crypto.subtle` +
+    `crypto.hash`/`hkdfSync`, `DOMException`, `AbortSignal.any`/`timeout`,
+    `URL.canParse`/`URL.parse`, `URLPattern`, `BroadcastChannel`,
+    `MessageChannel`/`MessagePort`, RFC 6455 `WebSocket` client/server,
+    `node:dgram` (UDP via epoll), `node:vm`, `util.styleText`/
+    `stripVTControlCharacters`, `fs.cpSync`/`globSync`, full TDZ/`const`/
+    `for (let)` per-iteration `Upval`s/strict-mode/SameValueZero `-0`/stable
+    UTF-16 `Array.prototype.sort`/`Symbol.species`/native subclassing
+    hardening, `Float16Array`/`DataView`
     `getFloat16`/`setFloat16`/`Math.f16round`, `Uint8Array` Base64/Hex,
     `Error.isError`, `Promise.try`, `Object.groupBy`/`Map.groupBy`,
     `Object.defineProperties`/`isExtensible`/`propertyIsEnumerable`/
@@ -2341,15 +2354,19 @@ Working end to end on all targets:
     `VK_INT_UNDEF` integer Add/Sub fast path, `locElemHint` IC propagation,
     delayed multi-loop setup OSR, cold `execColdOp` outlining, shared
     `vm_url.h` & `VmIRBuilder`, 16 disjoint `JsTbaa` classes, 3-tier
-    `-O2`/`-Os`/`-O1` compaction, tiered OSR, and polymorphic ICs; `4.17 MB`
-    `.text`). Passes 9 standard JS benchmarks byte-for-byte against QuickJS
-    and Node.js v26.8.1 (V8) with `--verify-ir` clean: **25.65x** QuickJS and
-    **2.80x** Node v26 geomean (`13.2 ms` vs `37.1 ms`, `spectralnorm` 6.44x,
-    `mandelbrot` 6.30x, `json_map` `6.9 ms` = 4.03x Node / 1.92x QuickJS,
-    `nsieve` 3.54x, `scimark` `21.8 ms` = 2.31x, `fannkuchredux` `14.6 ms` =
-    2.14x, `nbody` 1.64x, `binarytrees` `25.8 ms` = 1.69x, `richards`
-    `20.3 ms` = 1.33x, 9/9 sweep, `make bench-js`), plus 100% Node.js v26.8.1
-    parity across all 10 Tier 1 categories.
+    `-O2`/`-Os`/`-O1` compaction, 2-level `itemCheck` peeling + BFS-prefetch
+    leaf-skip `markObj`, 2-lane `IT_VF64` lockstep `nbody` + epoch-cached
+    distinctness, `mandelbrot` `sqPhi` + 2-step unroll, guarded intra-BB
+    `upvalCache`, tiered OSR, and polymorphic ICs; `4.36 MB` `.text`). Passes
+    9 standard JS benchmarks byte-for-byte against QuickJS and Node.js v26.8.1
+    (V8) with `--verify-ir` clean: **26.37x** QuickJS and **2.87x** Node v26
+    geomean (`12.8 ms` vs `36.6 ms`, `mandelbrot` `8.8 ms` = 6.70x Node /
+    170.10x QuickJS, `spectralnorm` `6.0 ms` = 6.10x, `json_map` `6.8 ms` =
+    3.81x Node / 1.92x QuickJS, `nsieve` 3.39x, `scimark` `21.0 ms` = 2.47x,
+    `fannkuchredux` `14.0 ms` = 2.17x, `nbody` `23.0 ms` = 1.87x,
+    `binarytrees` `25.6 ms` = 1.75x, `richards` `18.7 ms` = 1.41x, 9/9 sweep,
+    `make bench-js`), plus 100% Node.js v26.8.1 parity across all 10 Tier 1
+    categories.
   - `examples/vm/jvm.cc` (+ `examples/vm/jvm_tests.h`) & `examples/vm/bench-jvm/`:
     multi-class Java 8–21 JVM (`-cp` + ZIP/DEFLATE `.jar` loader & `-jar`
     `MANIFEST.MF`, `0xCAFEBABE`, thread-safe `<clinit>` once-init, lazy
@@ -2375,7 +2392,16 @@ Working end to end on all targets:
     `SynchronousQueue`, `PriorityBlockingQueue`, `ThreadLocalRandom`,
     `ConcurrentHashMap`, `CopyOnWriteArrayList`, `ConcurrentLinkedQueue`,
     `BlockingQueue`, `ExecutorService`/`ScheduledExecutorService`/
-    `CompletableFuture`), shared `vm_crypto.h` (`MessageDigest` incl.
+    `newVirtualThreadPerTaskExecutor`/`CompletableFuture` (`allOf`/`anyOf`/
+    `thenCombine`/`thenCompose`/`handle`/`whenComplete`/`orTimeout`), Java 21
+    `Thread.ofVirtual()` & `Runtime.version()`, `ClassValue`, `BitSet`,
+    `StringTokenizer`, `ManagementFactory`, Linux `inotify` `WatchService`,
+    Java 9–16 `Stream`/`Collectors` (`iterate`/`takeWhile`/`dropWhile`/
+    `mapMulti`/`toList`/`teeing`/`filtering`/`flatMapping`/`partitioningBy`),
+    `UTF-16BE`/`UTF-16LE`/`ISO-8859-1` `CharsetEncoder`/`Decoder`,
+    `CharArrayReader`/`Writer`, `Properties` XML, `Matcher.results`/
+    `replaceAll(Fn)`/`region`, `Base64` MIME, shared `vm_crypto.h`
+    (`MessageDigest` incl.
     `isEqual`, `Mac`, `SecureRandom`, `Base64`, `HexFormat`, `UUID`,
     `VmOpenSSLCrypto` `javax.crypto.Cipher` AES-GCM/CBC/CTR/ECB/
     ChaCha20-Poly1305, `SecretKeyFactory` PBKDF2, `KeyFactory` X509/PKCS8, &
@@ -2422,14 +2448,18 @@ Working end to end on all targets:
     `String.equals`/`HashMap<String|Integer, V>` probe-0 + `BlkHmProbe`,
     subclass-tree CHA + lambda devirtualization/inlining + 4-way PIC, shared
     `vm_url.h` & `VmIRBuilder`, `ClassWriter` `string_view` refactoring, JIT
-    `try`/`catch` & `ACC_SYNCHRONIZED`; `3.60 MB` `.text`). Passes 9
+    `try`/`catch` & `ACC_SYNCHRONIZED`, JVMS `MIN_VALUE/-1`, `f2i`/`d2i`/
+    `f2l`/`d2l` NaN/saturation, `boolean[]` `bastore` `& 1`, `wide >= 256`,
+    maximally-specific interface defaults, `kDistinctRefArrFlag` O(1) cache,
+    `locSymArrLen`, inline SWAR GC popcount, 2-level allocating self-peel, and
+    fast-tier `-O1` for giant OO modules; `3.73 MB` `.text`). Passes 9
     `javac 26`-compiled Java benchmarks byte-for-byte against OpenJDK 26
-    HotSpot with `--verify-ir` clean: **4.47x** OpenJDK 26 geomean (`9.4 ms`
-    vs `41.8 ms`, `Mandelbrot` 9.39x at `6.6 ms`, `SpectralNorm` 8.40x at
-    `4.6 ms`, `CollectionsBench` 6.68x at `7.2 ms`, `NSieve` 6.18x at `5.3 ms`,
-    `SciMark` 3.45x at `13.8 ms`, `FannkuchRedux` 3.22x at `11.4 ms`,
-    `Richards` 3.00x at `7.7 ms`, `BinaryTrees` 2.76x at `18.3 ms`, `NBody`
-    2.37x at `21.1 ms`, 9/9 sweep, `make bench-jvm`).
+    HotSpot with `--verify-ir` clean: **4.62x** OpenJDK 26 geomean (`9.0 ms`
+    vs `41.7 ms`, `Mandelbrot` 9.46x at `6.5 ms`, `SpectralNorm` 8.41x at
+    `4.6 ms`, `CollectionsBench` 7.94x at `6.1 ms`, `NSieve` 6.08x at `5.4 ms`,
+    `Richards` 3.52x at `6.9 ms`, `SciMark` 3.30x at `13.9 ms`, `FannkuchRedux`
+    3.28x at `11.4 ms`, `BinaryTrees` 2.82x at `17.7 ms`, `NBody` 2.32x at
+    `21.0 ms`, 9/9 sweep, `make bench-jvm`).
   - Shared VM headers (`examples/vm/vm_{jit,slab,bigint,hash,crypto,zlib,url}.h`)
     and `Makefile` (`librivr-host`, `examples-vm`, `test-vm`, `bench-lua`,
     `bench-js`, `bench-jvm`).
