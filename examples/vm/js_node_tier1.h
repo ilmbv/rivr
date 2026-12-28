@@ -1846,6 +1846,299 @@ static JSVal natFsTruncateSync(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
   return JS_UNDEF;
 }
 
+[[gnu::noinline, gnu::cold]] static JSVal natFsCpSync(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 2)
+    rt->throwTypeError("fs.cpSync requires src and dest paths");
+  std::string srcStr = rt->toString(a[0]);
+  std::string dstStr = rt->toString(a[1]);
+  bool recursive = false, force = true, errorOnExist = false, dereference = false;
+  JSVal filterFn = JS_UNDEF;
+  if (n > 2 && isObjectLike(a[2])) {
+    JSVal v = rt->getProp(a[2], rt->internProp("recursive"));
+    if (v != JS_UNDEF)
+      recursive = isTruthy(v);
+    v = rt->getProp(a[2], rt->internProp("force"));
+    if (v != JS_UNDEF)
+      force = isTruthy(v);
+    v = rt->getProp(a[2], rt->internProp("errorOnExist"));
+    if (v != JS_UNDEF)
+      errorOnExist = isTruthy(v);
+    v = rt->getProp(a[2], rt->internProp("dereference"));
+    if (v != JS_UNDEF)
+      dereference = isTruthy(v);
+    v = rt->getProp(a[2], rt->internProp("filter"));
+    if (isTag(v, TAG_FUNC))
+      filterFn = v;
+  }
+  namespace fs = std::filesystem;
+  JSVal roots[1] = {filterFn};
+  GcFrame gf{rt->gcTop, roots, 1};
+  rt->gcTop = &gf;
+  auto copyOne = [&](auto& self, const fs::path& sp, const fs::path& dp) -> void {
+    if (isTag(roots[0], TAG_FUNC)) {
+      JSVal fa[2] = {fromPtr(TAG_STR, rt->newString(sp.string())), fromPtr(TAG_STR, rt->newString(dp.string()))};
+      if (!isTruthy(rt->call(roots[0], JS_UNDEF, fa, 2)))
+        return;
+    }
+    std::error_code ec;
+    fs::file_status st = dereference ? fs::status(sp, ec) : fs::symlink_status(sp, ec);
+    if (ec)
+      throwFsErrno(rt, "cp", sp.string(), ec.value() ? ec.value() : ENOENT);
+    if (fs::is_directory(st)) {
+      if (!recursive)
+        throwFsErrno(rt, "cp", sp.string(), EISDIR);
+      fs::create_directories(dp, ec);
+      if (ec)
+        throwFsErrno(rt, "cp", dp.string(), ec.value());
+      for (const auto& entry : fs::directory_iterator(sp, ec)) {
+        if (ec)
+          break;
+        self(self, entry.path(), dp / entry.path().filename());
+      }
+      if (ec)
+        throwFsErrno(rt, "cp", sp.string(), ec.value());
+      return;
+    }
+    std::error_code exEc;
+    bool dstExists = fs::exists(fs::symlink_status(dp, exEc));
+    if (dstExists) {
+      if (errorOnExist && !force)
+        throwFsErrno(rt, "cp", dp.string(), EEXIST);
+      if (!force)
+        return;
+      fs::remove(dp, ec);
+    } else if (dp.has_parent_path()) {
+      fs::create_directories(dp.parent_path(), ec);
+    }
+    if (fs::is_symlink(st) && !dereference) {
+      fs::path target = fs::read_symlink(sp, ec);
+      if (ec)
+        throwFsErrno(rt, "cp", sp.string(), ec.value());
+      fs::create_symlink(target, dp, ec);
+      if (ec)
+        throwFsErrno(rt, "cp", dp.string(), ec.value());
+      return;
+    }
+    fs::copy_file(sp, dp, force ? fs::copy_options::overwrite_existing : fs::copy_options::none, ec);
+    if (ec)
+      throwFsErrno(rt, "cp", dp.string(), ec.value());
+  };
+  copyOne(copyOne, fs::path(srcStr), fs::path(dstStr));
+  rt->gcTop = gf.prev;
+  return JS_UNDEF;
+}
+
+[[gnu::noinline, gnu::cold]] static bool globMatchSegment(std::string_view pat, std::string_view str) {
+  size_t pi = 0, si = 0, starP = std::string_view::npos, starS = 0;
+  while (si < str.size()) {
+    if (pi < pat.size() && pat[pi] == '?') {
+      pi++;
+      si++;
+    } else if (pi < pat.size() && pat[pi] == '*') {
+      starP = pi++;
+      starS = si;
+    } else if (pi < pat.size() && pat[pi] == '[') {
+      size_t j = pi + 1;
+      bool neg = false;
+      if (j < pat.size() && (pat[j] == '!' || pat[j] == '^')) {
+        neg = true;
+        j++;
+      }
+      bool matched = false;
+      unsigned char ch = (unsigned char)str[si];
+      while (j < pat.size() && pat[j] != ']') {
+        unsigned char c1 = (unsigned char)pat[j];
+        if (j + 2 < pat.size() && pat[j + 1] == '-' && pat[j + 2] != ']') {
+          unsigned char c2 = (unsigned char)pat[j + 2];
+          if (ch >= c1 && ch <= c2)
+            matched = true;
+          j += 3;
+        } else {
+          if (ch == c1)
+            matched = true;
+          j++;
+        }
+      }
+      if (j < pat.size() && pat[j] == ']' && (matched ^ neg)) {
+        pi = j + 1;
+        si++;
+      } else if (starP != std::string_view::npos) {
+        pi = starP + 1;
+        si = ++starS;
+      } else {
+        return false;
+      }
+    } else if (pi < pat.size() && pat[pi] == str[si]) {
+      pi++;
+      si++;
+    } else if (starP != std::string_view::npos) {
+      pi = starP + 1;
+      si = ++starS;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.size() && pat[pi] == '*')
+    pi++;
+  return pi == pat.size();
+}
+
+[[gnu::noinline, gnu::cold]] static std::vector<std::string> globSplitPath(std::string_view s) {
+  std::vector<std::string> out;
+  size_t i = 0;
+  while (i < s.size()) {
+    while (i < s.size() && s[i] == '/')
+      i++;
+    size_t st = i;
+    while (i < s.size() && s[i] != '/')
+      i++;
+    if (i > st)
+      out.emplace_back(s.substr(st, i - st));
+  }
+  return out;
+}
+
+[[gnu::noinline, gnu::cold]] static bool globMatchPath(const std::vector<std::string>& pSegs, size_t pi,
+                                                       const std::vector<std::string>& sSegs, size_t si) {
+  while (pi < pSegs.size() && si < sSegs.size()) {
+    if (pSegs[pi] == "**") {
+      if (pi + 1 == pSegs.size())
+        return true;
+      for (size_t k = si; k <= sSegs.size(); k++)
+        if (globMatchPath(pSegs, pi + 1, sSegs, k))
+          return true;
+      return false;
+    }
+    if (!globMatchSegment(pSegs[pi], sSegs[si]))
+      return false;
+    pi++;
+    si++;
+  }
+  while (pi < pSegs.size() && pSegs[pi] == "**")
+    pi++;
+  return pi == pSegs.size() && si == sSegs.size();
+}
+
+[[gnu::noinline, gnu::cold]] static void globExpandBraces(const std::string& pat, std::vector<std::string>& out) {
+  size_t l = pat.find('{');
+  if (l == std::string::npos) {
+    out.push_back(pat);
+    return;
+  }
+  int depth = 0;
+  size_t r = std::string::npos;
+  std::vector<size_t> commas;
+  for (size_t i = l; i < pat.size(); i++) {
+    if (pat[i] == '{')
+      depth++;
+    else if (pat[i] == '}') {
+      if (--depth == 0) {
+        r = i;
+        break;
+      }
+    } else if (pat[i] == ',' && depth == 1) {
+      commas.push_back(i);
+    }
+  }
+  if (r == std::string::npos || commas.empty()) {
+    out.push_back(pat);
+    return;
+  }
+  std::string pre = pat.substr(0, l), post = pat.substr(r + 1);
+  size_t start = l + 1;
+  commas.push_back(r);
+  for (size_t c : commas) {
+    globExpandBraces(pre + pat.substr(start, c - start) + post, out);
+    start = c + 1;
+  }
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natFsGlobSync(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n == 0)
+    rt->throwTypeError("fs.globSync requires a pattern");
+  std::vector<std::string> rawPats;
+  if (isTag(a[0], TAG_ARR)) {
+    JSArray* pa = asPtr<JSArray>(a[0]);
+    for (u32 i = 0; i < pa->len; i++)
+      globExpandBraces(rt->toString(pa->data[i]), rawPats);
+  } else {
+    globExpandBraces(rt->toString(a[0]), rawPats);
+  }
+  namespace fs = std::filesystem;
+  std::string cwdStr = ".";
+  JSVal excludeFn = JS_UNDEF;
+  std::vector<std::vector<std::string>> excludePats;
+  if (n > 1 && isObjectLike(a[1])) {
+    JSVal cv = rt->getProp(a[1], rt->internProp("cwd"));
+    if (cv != JS_UNDEF)
+      cwdStr = rt->toString(cv);
+    JSVal ev = rt->getProp(a[1], rt->internProp("exclude"));
+    if (isTag(ev, TAG_FUNC)) {
+      excludeFn = ev;
+    } else if (isTag(ev, TAG_ARR)) {
+      JSArray* ea = asPtr<JSArray>(ev);
+      for (u32 i = 0; i < ea->len; i++) {
+        std::vector<std::string> exp;
+        globExpandBraces(rt->toString(ea->data[i]), exp);
+        for (const auto& ep : exp)
+          excludePats.push_back(globSplitPath(ep));
+      }
+    }
+  }
+  std::vector<std::vector<std::string>> patSegs;
+  for (const auto& p : rawPats)
+    patSegs.push_back(globSplitPath(p));
+  std::vector<std::string> matches;
+  std::unordered_set<std::string> seen;
+  JSVal roots[1] = {excludeFn};
+  GcFrame gf{rt->gcTop, roots, 1};
+  rt->gcTop = &gf;
+  fs::path base(cwdStr);
+  std::error_code ec;
+  if (fs::exists(base, ec) && fs::is_directory(base, ec)) {
+    for (fs::recursive_directory_iterator it(base, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+      std::error_code relEc;
+      std::string rel = fs::relative(it->path(), base, relEc).generic_string();
+      if (relEc || rel.empty() || rel == ".")
+        continue;
+      auto segs = globSplitPath(rel);
+      bool excl = false;
+      for (const auto& ep : excludePats)
+        if (globMatchPath(ep, 0, segs, 0)) {
+          excl = true;
+          break;
+        }
+      if (!excl && isTag(roots[0], TAG_FUNC)) {
+        JSVal rv = fromPtr(TAG_STR, rt->newString(rel));
+        if (isTruthy(rt->call(roots[0], JS_UNDEF, &rv, 1)))
+          excl = true;
+      }
+      if (excl) {
+        if (it->is_directory(relEc))
+          it.disable_recursion_pending();
+        continue;
+      }
+      for (const auto& ps : patSegs) {
+        if (globMatchPath(ps, 0, segs, 0)) {
+          if (seen.insert(rel).second)
+            matches.push_back(rel);
+          break;
+        }
+      }
+    }
+  }
+  std::sort(matches.begin(), matches.end());
+  JSArray* out = rt->newArray((u32)matches.size());
+  JSVal ov = fromPtr(TAG_ARR, out);
+  GcFrame gf2{rt->gcTop, &ov, 1};
+  rt->gcTop = &gf2;
+  for (u32 i = 0; i < (u32)matches.size(); i++)
+    out->data[i] = fromPtr(TAG_STR, rt->newString(matches[i]));
+  rt->gcTop = gf.prev;
+  return ov;
+}
+
 static JSVal natFsWatchClose(JSRuntime* rt, JSVal th, const JSVal*, u32) {
   if (!isTag(th, TAG_OBJ) || !rt->tier1)
     return JS_UNDEF;
@@ -2551,6 +2844,98 @@ static JSVal makeAbFromVec(JSRuntime* rt, const std::vector<uint8_t>& v) {
   if (!v.empty())
     memcpy(asNative<JSArrayBuffer, NK_ARRAYBUFFER>(ab)->data, v.data(), v.size());
   return fromPtr(TAG_OBJ, ab);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natCryptoHash(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 2)
+    rt->throwTypeError("crypto.hash requires algorithm and data");
+  std::string alg = rt->toString(a[0]);
+  std::string norm;
+  for (char c : alg) {
+    if (c == '-' || c == '_')
+      continue;
+    norm.push_back((c >= 'A' && c <= 'Z') ? (char)(c + 32) : c);
+  }
+  std::vector<uint8_t> data = jsValToBytes(rt, a[1]);
+  std::vector<uint8_t> digest;
+  if (norm == "sha256")
+    digest = vmHashSha256(data.data(), data.size());
+  else if (norm == "sha512")
+    digest = vmHashSha512(data.data(), data.size());
+  else if (norm == "sha384")
+    digest = vmHashSha384(data.data(), data.size());
+  else if (norm == "sha1")
+    digest = vmHashSha1(data.data(), data.size());
+  else if (norm == "md5")
+    digest = vmHashMd5(data.data(), data.size());
+  else
+    rt->throwTypeError("Digest method not supported: " + alg);
+  std::string enc = (n > 2 && a[2] != JS_UNDEF) ? rt->toString(a[2]) : "hex";
+  if (enc == "buffer") {
+    JSTypedArray* buf = rt->newBuffer((u32)digest.size());
+    if (!digest.empty())
+      memcpy(buf->data, digest.data(), digest.size());
+    return fromPtr(TAG_TYPED, buf);
+  }
+  JSVal encV = fromPtr(TAG_STR, rt->newString(enc));
+  return finishDigest(rt, digest, &encV, 1);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natCryptoHkdfSync(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 5)
+    rt->throwTypeError("crypto.hkdfSync requires digest, ikm, salt, info, keylen");
+  std::string alg = rt->toString(a[0]);
+  std::string norm;
+  for (char c : alg) {
+    if (c == '-' || c == '_')
+      continue;
+    norm.push_back((c >= 'A' && c <= 'Z') ? (char)(c + 32) : c);
+  }
+  std::string hName;
+  size_t hashLen = 0;
+  if (norm == "sha256") {
+    hName = "SHA-256";
+    hashLen = 32;
+  } else if (norm == "sha512") {
+    hName = "SHA-512";
+    hashLen = 64;
+  } else if (norm == "sha384") {
+    hName = "SHA-384";
+    hashLen = 48;
+  } else if (norm == "sha1") {
+    hName = "SHA-1";
+    hashLen = 20;
+  } else {
+    rt->throwTypeError("Invalid HKDF digest: " + alg);
+  }
+  std::vector<uint8_t> ikm = jsValToBytes(rt, a[1]);
+  std::vector<uint8_t> salt = jsValToBytes(rt, a[2]);
+  std::vector<uint8_t> info = jsValToBytes(rt, a[3]);
+  double kld = rt->toNumberVal(a[4]);
+  if (!std::isfinite(kld) || kld < 0.0 || std::trunc(kld) != kld || kld > (double)(255 * hashLen))
+    rt->throwRangeError("Invalid HKDF keylen");
+  size_t keylen = (size_t)kld;
+  if (salt.empty())
+    salt.assign(hashLen, 0);
+  bool ok = false;
+  // RFC 5869 Step 1: HKDF-Extract(salt, IKM) -> PRK
+  std::vector<uint8_t> prk = subtleComputeHmac(hName, salt.data(), salt.size(), ikm.data(), ikm.size(), ok);
+  // RFC 5869 Step 2: HKDF-Expand(PRK, info, L) -> OKM
+  std::vector<uint8_t> okm;
+  okm.reserve(keylen);
+  std::vector<uint8_t> prev;
+  size_t nBlocks = (keylen + hashLen - 1) / hashLen;
+  for (size_t i = 1; i <= nBlocks; i++) {
+    std::vector<uint8_t> inp;
+    inp.reserve(prev.size() + info.size() + 1);
+    inp.insert(inp.end(), prev.begin(), prev.end());
+    inp.insert(inp.end(), info.begin(), info.end());
+    inp.push_back((uint8_t)i);
+    prev = subtleComputeHmac(hName, prk.data(), prk.size(), inp.data(), inp.size(), ok);
+    size_t take = std::min(prev.size(), keylen - okm.size());
+    okm.insert(okm.end(), prev.begin(), prev.begin() + (ptrdiff_t)take);
+  }
+  return makeAbFromVec(rt, okm);
 }
 
 static std::vector<uint8_t> subtleBytesArg(JSRuntime* rt, JSVal v) {
@@ -5089,6 +5474,32 @@ static const char* kTier1CoreModsBootstrapJs = R"JS(
     return str.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g, '');
   }
 
+  const _ansiStyles = {
+    reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24],
+    blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
+    doubleunderline: [21, 24], framed: [51, 54], overlined: [53, 55],
+    black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39],
+    magenta: [35, 39], cyan: [36, 39], white: [37, 39], gray: [90, 39], grey: [90, 39],
+    blackBright: [90, 39], redBright: [91, 39], greenBright: [92, 39], yellowBright: [93, 39],
+    blueBright: [94, 39], magentaBright: [95, 39], cyanBright: [96, 39], whiteBright: [97, 39],
+    bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49], bgBlue: [44, 49],
+    bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49], bgGray: [100, 49], bgGrey: [100, 49],
+    bgBlackBright: [100, 49], bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49],
+    bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49]
+  };
+  function styleText(format, text) {
+    if (typeof text !== 'string') throw new TypeError('The "text" argument must be of type string');
+    const fmts = Array.isArray(format) ? format : [format];
+    let out = text;
+    for (let i = fmts.length - 1; i >= 0; i--) {
+      const f = fmts[i];
+      const pair = typeof f === 'string' ? _ansiStyles[f] : null;
+      if (!pair) throw new TypeError('Invalid styleText format: ' + String(f));
+      out = '\x1b[' + pair[0] + 'm' + out + '\x1b[' + pair[1] + 'm';
+    }
+    return out;
+  }
+
   function parseArgs(config) {
     const cfg = config || {};
     const args = cfg.args !== undefined ? Array.from(cfg.args) : process.argv.slice(2);
@@ -5210,7 +5621,7 @@ static const char* kTier1CoreModsBootstrapJs = R"JS(
     isNativeError: (v) => v instanceof Error
   };
 
-  const utilMod = { promisify, callbackify, inspect, format, inherits, deprecate, parseArgs, stripVTControlCharacters, types, TextEncoder, TextDecoder };
+  const utilMod = { promisify, callbackify, inspect, format, inherits, deprecate, parseArgs, stripVTControlCharacters, styleText, types, TextEncoder, TextDecoder };
 
   // --- assert & assert/strict ---
   class AssertionError extends Error {
@@ -6144,6 +6555,8 @@ static void attachCryptoTier1Exts(JSRuntime* rt) {
   auto addM = [&](const char* nm, JSNativeFn fn) {
     rt->setObjProp(co, rt->internProp(nm), fromPtr(TAG_FUNC, rt->newClosure(nullptr, fn)));
   };
+  addM("hash", natCryptoHash);
+  addM("hkdfSync", natCryptoHkdfSync);
   addM("createCipheriv", natCryptoCreateCipheriv);
   addM("createDecipheriv", natCryptoCreateDecipheriv);
   addM("pbkdf2Sync", natCryptoPbkdf2Sync);
@@ -7322,7 +7735,291 @@ static const char* kWebRound6BootstrapJs = R"JS(
     }
   }
   WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
-  return { MessageChannel, MessagePort, WebSocket };
+
+  // --- WHATWG BroadcastChannel (event-loop async delivery via structuredClone) ---
+  const _bcChannels = new Map();
+  class BroadcastChannel extends EventTarget {
+    constructor(name) {
+      super();
+      this.name = String(name);
+      this._closed = false;
+      this._refed = true;
+      this._onmessage = null;
+      this._onmessageerror = null;
+      let set = _bcChannels.get(this.name);
+      if (!set) { set = new Set(); _bcChannels.set(this.name, set); }
+      set.add(this);
+    }
+    get onmessage() { return this._onmessage; }
+    set onmessage(fn) {
+      if (this._onmessage) this.removeEventListener('message', this._onmessage);
+      this._onmessage = typeof fn === 'function' ? fn : null;
+      if (this._onmessage) this.addEventListener('message', this._onmessage);
+    }
+    get onmessageerror() { return this._onmessageerror; }
+    set onmessageerror(fn) {
+      if (this._onmessageerror) this.removeEventListener('messageerror', this._onmessageerror);
+      this._onmessageerror = typeof fn === 'function' ? fn : null;
+      if (this._onmessageerror) this.addEventListener('messageerror', this._onmessageerror);
+    }
+    postMessage(message) {
+      if (this._closed) throw new DOMException('Channel is closed', 'InvalidStateError');
+      const set = _bcChannels.get(this.name);
+      if (!set) return;
+      const targets = [];
+      for (const ch of set) if (ch !== this && !ch._closed) targets.push(ch);
+      for (const dst of targets) {
+        const cloned = structuredClone(message);
+        const t = setTimeout(() => {
+          if (dst._closed) return;
+          dst.dispatchEvent({ type: 'message', data: cloned, origin: '', lastEventId: '', source: null, ports: [] });
+        }, 0);
+        if (!dst._refed && t && typeof t.unref === 'function') t.unref();
+      }
+    }
+    close() {
+      if (this._closed) return;
+      this._closed = true;
+      const set = _bcChannels.get(this.name);
+      if (set) { set.delete(this); if (set.size === 0) _bcChannels.delete(this.name); }
+    }
+    ref() { this._refed = true; return this; }
+    unref() { this._refed = false; return this; }
+  }
+
+  // --- WHATWG URLPattern ---
+  const _upComps = ['protocol', 'username', 'password', 'hostname', 'port', 'pathname', 'search', 'hash'];
+  const _upEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  function _compileUrlPatComp(pat, comp, ignoreCase) {
+    if (pat === undefined || pat === '*') {
+      return { raw: '*', re: new RegExp('^(.*)$', ignoreCase ? 'i' : ''), names: ['0'], hasRegex: false };
+    }
+    const segSep = comp === 'pathname' ? '/' : (comp === 'hostname' ? '.' : '');
+    const defaultSeg = segSep ? ('[^' + _upEsc(segSep) + ']+') : '[^/]+';
+    let src = '^', names = [], wildIdx = 0, hasRegex = false, i = 0;
+    const n = pat.length;
+    while (i < n) {
+      const ch = pat[i];
+      if (ch === '\\' && i + 1 < n) {
+        src += _upEsc(pat[i + 1]);
+        i += 2;
+      } else if (ch === '*') {
+        names.push(String(wildIdx++));
+        src += '(.*)';
+        i++;
+      } else if (ch === ':') {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_$]/.test(pat[j])) j++;
+        if (j === i + 1) { src += ':'; i++; continue; }
+        const nm = pat.slice(i + 1, j);
+        i = j;
+        let grpRe = defaultSeg;
+        if (i < n && pat[i] === '(') {
+          let d = 1, k = i + 1;
+          while (k < n && d > 0) {
+            if (pat[k] === '\\') k += 2;
+            else { if (pat[k] === '(') d++; else if (pat[k] === ')') d--; k++; }
+          }
+          grpRe = pat.slice(i + 1, k - 1);
+          hasRegex = true;
+          i = k;
+        }
+        let mod = '';
+        if (i < n && (pat[i] === '?' || pat[i] === '+' || pat[i] === '*')) mod = pat[i++];
+        names.push(nm);
+        if (mod === '?') src += '(' + grpRe + ')?';
+        else if (mod === '+') src += '(' + grpRe + '(?:' + _upEsc(segSep) + grpRe + ')*)';
+        else if (mod === '*') src += '(' + grpRe + '(?:' + _upEsc(segSep) + grpRe + ')*)?';
+        else src += '(' + grpRe + ')';
+      } else if (ch === '(') {
+        let d = 1, k = i + 1;
+        while (k < n && d > 0) {
+          if (pat[k] === '\\') k += 2;
+          else { if (pat[k] === '(') d++; else if (pat[k] === ')') d--; k++; }
+        }
+        names.push(String(wildIdx++));
+        hasRegex = true;
+        const inner = pat.slice(i + 1, k - 1);
+        i = k;
+        let mod = '';
+        if (i < n && (pat[i] === '?' || pat[i] === '+' || pat[i] === '*')) mod = pat[i++];
+        src += '(' + inner + ')' + mod;
+      } else if (ch === '{') {
+        let d = 1, k = i + 1;
+        while (k < n && d > 0) {
+          if (pat[k] === '\\') k += 2;
+          else { if (pat[k] === '{') d++; else if (pat[k] === '}') d--; k++; }
+        }
+        const sub = _compileUrlPatComp(pat.slice(i + 1, k - 1), comp, ignoreCase);
+        for (const nm of sub.names) names.push(nm);
+        if (sub.hasRegex) hasRegex = true;
+        const inner = sub.re.source.slice(1, -1);
+        i = k;
+        let mod = '';
+        if (i < n && (pat[i] === '?' || pat[i] === '+' || pat[i] === '*')) mod = pat[i++];
+        src += '(?:' + inner + ')' + mod;
+      } else {
+        src += _upEsc(ch);
+        i++;
+      }
+    }
+    src += '$';
+    return { raw: pat, re: new RegExp(src, ignoreCase ? 'i' : ''), names, hasRegex };
+  }
+  function _parseUrlPatStr(str, base) {
+    // Parse URL-like pattern string preserving :param and * wildcards across components
+    let s = String(str);
+    let init = {};
+    if (base !== undefined) {
+      const b = new URL(String(base));
+      init.protocol = b.protocol.replace(/:$/, '');
+      init.username = b.username;
+      init.password = b.password;
+      init.hostname = b.hostname;
+      init.port = b.port;
+      init.pathname = b.pathname;
+      init.search = b.search.replace(/^\?/, '');
+      init.hash = b.hash.replace(/^#/, '');
+    }
+    const pm = /^([A-Za-z][A-Za-z0-9+.-]*|\*):\/\//.exec(s);
+    if (pm) {
+      init.protocol = pm[1];
+      s = s.slice(pm[0].length);
+      const slash = s.search(/[/?#]/);
+      const auth = slash >= 0 ? s.slice(0, slash) : s;
+      s = slash >= 0 ? s.slice(slash) : '/';
+      let hostPort = auth;
+      const at = auth.lastIndexOf('@');
+      if (at >= 0) {
+        const up = auth.slice(0, at);
+        hostPort = auth.slice(at + 1);
+        const col = up.indexOf(':');
+        init.username = col >= 0 ? up.slice(0, col) : up;
+        init.password = col >= 0 ? up.slice(col + 1) : '';
+      } else {
+        init.username = '*';
+        init.password = '*';
+      }
+      const pCol = hostPort.lastIndexOf(':');
+      if (pCol > 0 && !hostPort.slice(pCol + 1).includes(']') && /^(\d+|\*|:[A-Za-z0-9_]+)$/.test(hostPort.slice(pCol + 1))) {
+        init.hostname = hostPort.slice(0, pCol);
+        init.port = hostPort.slice(pCol + 1);
+      } else {
+        init.hostname = hostPort;
+        init.port = '';
+      }
+    } else if (base === undefined) {
+      throw new TypeError('Invalid URLPattern: relative pattern without baseURL');
+    }
+    const hIdx = s.indexOf('#');
+    if (hIdx >= 0) { init.hash = s.slice(hIdx + 1); s = s.slice(0, hIdx); }
+    else if (pm) init.hash = '';
+    const qIdx = s.indexOf('?');
+    if (qIdx >= 0) { init.search = s.slice(qIdx + 1); s = s.slice(0, qIdx); }
+    else if (pm) init.search = '';
+    if (s.length > 0) {
+      if (s[0] === '/') init.pathname = s;
+      else if (init.pathname) init.pathname = init.pathname.replace(/[^/]*$/, '') + s;
+      else init.pathname = '/' + s;
+    }
+    return init;
+  }
+  class URLPattern {
+    constructor(input, baseURL, options) {
+      let opts = options;
+      let init = {};
+      if (typeof input === 'string') {
+        init = _parseUrlPatStr(input, baseURL);
+      } else if (input && typeof input === 'object') {
+        if (baseURL && typeof baseURL === 'object' && options === undefined) opts = baseURL;
+        init = Object.assign({}, input);
+        if (init.baseURL !== undefined) {
+          const b = new URL(String(init.baseURL));
+          if (init.protocol === undefined) init.protocol = b.protocol.replace(/:$/, '');
+          if (init.hostname === undefined) init.hostname = b.hostname;
+          if (init.port === undefined) init.port = b.port;
+          if (init.pathname === undefined) init.pathname = b.pathname;
+        }
+      } else if (input !== undefined) {
+        throw new TypeError('Invalid URLPattern input');
+      }
+      const ic = !!(opts && opts.ignoreCase);
+      this._compiled = {};
+      let anyRe = false;
+      for (const c of _upComps) {
+        let pat = init[c];
+        if (pat !== undefined) {
+          pat = String(pat);
+          if (c === 'protocol' && pat.endsWith(':')) pat = pat.slice(0, -1);
+          if (c === 'search' && pat.startsWith('?')) pat = pat.slice(1);
+          if (c === 'hash' && pat.startsWith('#')) pat = pat.slice(1);
+        }
+        const comp = _compileUrlPatComp(pat, c, ic);
+        this._compiled[c] = comp;
+        this[c] = comp.raw;
+        if (comp.hasRegex) anyRe = true;
+      }
+      this.hasRegExpGroups = anyRe;
+    }
+    exec(input, baseURL) {
+      let vals = {};
+      const inputs = baseURL !== undefined ? [input, baseURL] : [input];
+      if (typeof input === 'string') {
+        let u;
+        try { u = baseURL !== undefined ? new URL(input, baseURL) : new URL(input); }
+        catch { return null; }
+        vals.protocol = u.protocol.replace(/:$/, '');
+        vals.username = u.username;
+        vals.password = u.password;
+        vals.hostname = u.hostname;
+        vals.port = u.port;
+        vals.pathname = u.pathname;
+        vals.search = u.search.replace(/^\?/, '');
+        vals.hash = u.hash.replace(/^#/, '');
+      } else if (input && typeof input === 'object') {
+        if (input.baseURL !== undefined) {
+          let b;
+          try { b = new URL(String(input.baseURL)); } catch { return null; }
+          vals.protocol = b.protocol.replace(/:$/, '');
+          vals.username = b.username;
+          vals.password = b.password;
+          vals.hostname = b.hostname;
+          vals.port = b.port;
+          vals.pathname = b.pathname;
+          vals.search = b.search.replace(/^\?/, '');
+          vals.hash = b.hash.replace(/^#/, '');
+        }
+        for (const c of _upComps) {
+          if (input[c] !== undefined) {
+            let v = String(input[c]);
+            if (c === 'protocol' && v.endsWith(':')) v = v.slice(0, -1);
+            if (c === 'search' && v.startsWith('?')) v = v.slice(1);
+            if (c === 'hash' && v.startsWith('#')) v = v.slice(1);
+            vals[c] = v;
+          } else if (vals[c] === undefined) {
+            vals[c] = '';
+          }
+        }
+      } else {
+        return null;
+      }
+      const res = { inputs };
+      for (const c of _upComps) {
+        const comp = this._compiled[c];
+        const v = vals[c] || '';
+        const m = comp.re.exec(v);
+        if (!m) return null;
+        const groups = {};
+        for (let i = 0; i < comp.names.length; i++) groups[comp.names[i]] = m[i + 1];
+        res[c] = { input: v, groups };
+      }
+      return res;
+    }
+    test(input, baseURL) {
+      return this.exec(input, baseURL) !== null;
+    }
+  }
+  return { MessageChannel, MessagePort, WebSocket, BroadcastChannel, URLPattern };
 })
 )JS";
 
@@ -7347,6 +8044,8 @@ static const char* kWebRound6BootstrapJs = R"JS(
     globals[internGlobal("MessageChannel")] = getObjProp(o, internProp("MessageChannel"));
     globals[internGlobal("MessagePort")] = getObjProp(o, internProp("MessagePort"));
     globals[internGlobal("WebSocket")] = getObjProp(o, internProp("WebSocket"));
+    globals[internGlobal("BroadcastChannel")] = getObjProp(o, internProp("BroadcastChannel"));
+    globals[internGlobal("URLPattern")] = getObjProp(o, internProp("URLPattern"));
   }
   gcTop = gf.prev;
   lazyGlobalsReady = prevLazy;
@@ -7373,7 +8072,9 @@ static void attachFsTier1Exts(JSRuntime* rt) {
                         {"mkdtemp", natFspWrap<natFsMkdtempSync>},
                         {"access", natFspWrap<natFsAccessSync>},
                         {"chmod", natFspWrap<natFsChmodSync>},
-                        {"truncate", natFspWrap<natFsTruncateSync>}});
+                        {"truncate", natFspWrap<natFsTruncateSync>},
+                        {"cp", natFspWrap<natFsCpSync>},
+                        {"glob", natFspWrap<natFsGlobSync>}});
   }
   if (isTag(rt->fsModVal, TAG_OBJ)) {
     JSObject* fso = asPtr<JSObject>(rt->fsModVal);
@@ -7391,6 +8092,8 @@ static void attachFsTier1Exts(JSRuntime* rt) {
     addM(fso, "accessSync", natFsAccessSync);
     addM(fso, "chmodSync", natFsChmodSync);
     addM(fso, "truncateSync", natFsTruncateSync);
+    addM(fso, "cpSync", natFsCpSync);
+    addM(fso, "globSync", natFsGlobSync);
     addM(fso, "watch", natFsWatch);
     JSObject* c = rt->newObject(0, rt->objProto);
     auto setC = [&](const char* nm, int val) { rt->setObjProp(c, rt->internProp(nm), fromNum((double)val)); };
