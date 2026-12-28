@@ -696,6 +696,10 @@ struct Tier1State {
   JSVal webRound5Val = JS_UNDEF;
   JSVal subtleCryptoVal = JS_UNDEF;
   JSVal subtleNativeVal = JS_UNDEF;
+  JSVal webRound6Val = JS_UNDEF;
+  JSVal dgramModVal = JS_UNDEF;
+  JSVal dgramTickFn = JS_UNDEF;
+  JSVal vmModVal = JS_UNDEF;
   bool cryptoExtAdded = false;
   bool fsExtAdded = false;
   bool zlibExtAdded = false;
@@ -850,6 +854,10 @@ void JSRuntime::markTier1Roots() {
   markVal(t.webRound5Val);
   markVal(t.subtleCryptoVal);
   markVal(t.subtleNativeVal);
+  markVal(t.webRound6Val);
+  markVal(t.dgramModVal);
+  markVal(t.dgramTickFn);
+  markVal(t.vmModVal);
   for (const auto& w : t.fsWatches)
     markVal(w.obj);
 }
@@ -1167,7 +1175,7 @@ void JSRuntime::runEventLoopTier1() {
       }
     }
 
-    // 4. Drive active sockets/servers (net / tls / http / https)
+    // 4. Drive active sockets/servers (net / tls / http / https / dgram)
     bool hasIo = false;
     if (isTag(ioTickFn, TAG_FUNC)) {
       JSVal hasActive = call(ioTickFn, JS_UNDEF, nullptr, 0);
@@ -1175,6 +1183,12 @@ void JSRuntime::runEventLoopTier1() {
       hasIo = isTruthy(hasActive);
       if (!hasIo)
         ioTickFn = JS_UNDEF;
+    }
+    if (tier1 && isTag(tier1->dgramTickFn, TAG_FUNC)) {
+      JSVal hasDgram = call(tier1->dgramTickFn, JS_UNDEF, nullptr, 0);
+      drainMicrotasks();
+      if (isTruthy(hasDgram))
+        hasIo = true;
     }
 
     // 5. Find earliest timer & check if any ref'd handle keeps the loop alive
@@ -4093,6 +4107,7 @@ static const char* kTier1BuiltinModuleNames[] = {
     "buffer",
     "child_process",
     "crypto",
+    "dgram",
     "dns",
     "dns/promises",
     "events",
@@ -4119,6 +4134,7 @@ static const char* kTier1BuiltinModuleNames[] = {
     "tty",
     "url",
     "util",
+    "vm",
     "zlib",
 };
 
@@ -4696,15 +4712,24 @@ static const char* kTier1NetHttpTlsBootstrapJs = R"JS(
     let curReq = null;
     let curChunked = false;
     let curRem = 0;
+    let upgraded = false;
 
     function processBuf() {
-      while (true) {
+      while (!upgraded) {
         if (!curReq) {
           const hend = findHeaderEnd(buf);
           if (hend < 0) return;
           const headStr = Buffer.from(buf.subarray(0, hend)).toString('utf8');
           const meta = parseHttpHead(headStr, true);
           buf = buf.subarray(hend + 4);
+          if (meta.headers['upgrade'] && srv.listenerCount('upgrade') > 0) {
+            upgraded = true;
+            const head = Buffer.from(buf);
+            buf = Buffer.alloc(0);
+            const req = new IncomingMessage(meta, sock);
+            srv.emit('upgrade', req, sock, head);
+            return;
+          }
           const connHdr = (meta.headers['connection'] || '').toLowerCase();
           const keepAlive = meta.httpVersion === '1.1' ? (connHdr !== 'close') : (connHdr === 'keep-alive');
           const req = new IncomingMessage(meta, sock);
@@ -4750,6 +4775,7 @@ static const char* kTier1NetHttpTlsBootstrapJs = R"JS(
       }
     }
     sock.on('data', (chunk) => {
+      if (upgraded) return;
       buf = Buffer.concat([buf, chunk]);
       processBuf();
     });
@@ -6576,6 +6602,757 @@ static const char* kWebRound5BootstrapJs = R"JS(
   return getTier1(this).subtleCryptoVal;
 }
 
+// --- Round 6 Cold Natives: node:dgram (POSIX SOCK_DGRAM + epoll) & node:vm ---
+
+[[gnu::noinline, gnu::cold]] static JSVal makeUdpAddrObj(JSRuntime* rt, const struct sockaddr_in& sa) {
+  char ip[INET_ADDRSTRLEN] = {};
+  ::inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof(ip));
+  JSObject* o = rt->newObject(0, rt->objProto);
+  JSVal ov = fromPtr(TAG_OBJ, o);
+  GcFrame gf{rt->gcTop, &ov, 1};
+  rt->gcTop = &gf;
+  rt->setObjProp(o, rt->internProp("address"), fromPtr(TAG_STR, rt->newString(ip)));
+  rt->setObjProp(o, rt->internProp("family"), fromPtr(TAG_STR, rt->newString("IPv4")));
+  rt->setObjProp(o, rt->internProp("port"), fromNum((double)ntohs(sa.sin_port)));
+  rt->gcTop = gf.prev;
+  return ov;
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natUdpCreate(JSRuntime* rt, JSVal, const JSVal*, u32) {
+  int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0)
+    return makeTcpErrObj(rt, "socket", errno);
+  int one = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  ::fcntl(fd, F_SETFL, O_NONBLOCK);
+  ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return fromNum((double)fd);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natUdpBind(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 1)
+    return makeTcpErrObj(rt, "bind", EINVAL);
+  int fd = toInt32(a[0]);
+  int port = n > 1 && !isNullish(a[1]) ? toInt32(a[1]) : 0;
+  std::string host = (n > 2 && !isNullish(a[2])) ? rt->toString(a[2]) : "0.0.0.0";
+  if (host.empty() || host == "localhost")
+    host = host.empty() ? "0.0.0.0" : "127.0.0.1";
+  struct sockaddr_in sa{};
+  sa.sin_family = AF_INET;
+  sa.sin_port = htons((uint16_t)port);
+  if (::inet_pton(AF_INET, host.c_str(), &sa.sin_addr) != 1)
+    return makeTcpErrObj(rt, "bind", EINVAL);
+  if (::bind(fd, (struct sockaddr*)&sa, sizeof(sa)) != 0)
+    return makeTcpErrObj(rt, "bind", errno);
+  getTier1(rt).watchFd(fd, EPOLLIN);
+  socklen_t slen = sizeof(sa);
+  ::getsockname(fd, (struct sockaddr*)&sa, &slen);
+  return makeUdpAddrObj(rt, sa);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natUdpAddress(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  int fd = n > 0 ? toInt32(a[0]) : -1;
+  struct sockaddr_in sa{};
+  socklen_t slen = sizeof(sa);
+  if (fd < 0 || ::getsockname(fd, (struct sockaddr*)&sa, &slen) != 0)
+    return makeTcpErrObj(rt, "getsockname", fd < 0 ? EBADF : errno);
+  return makeUdpAddrObj(rt, sa);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natUdpSend(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 5)
+    return makeTcpErrObj(rt, "send", EINVAL);
+  int fd = toInt32(a[0]);
+  const uint8_t* ptr = nullptr;
+  size_t total = 0;
+  std::string strBuf;
+  if (isTag(a[1], TAG_TYPED)) {
+    JSTypedArray* ta = asPtr<JSTypedArray>(a[1]);
+    ptr = (const uint8_t*)ta->data;
+    total = (size_t)ta->len * taElemSize(ta->kind);
+  } else {
+    strBuf = rt->toString(a[1]);
+    ptr = (const uint8_t*)strBuf.data();
+    total = strBuf.size();
+  }
+  size_t off = (size_t)std::max<int64_t>(0, (int64_t)toNumber(a[2]));
+  size_t len = (size_t)std::max<int64_t>(0, (int64_t)toNumber(a[3]));
+  if (off > total)
+    off = total;
+  if (off + len > total)
+    len = total - off;
+  int port = toInt32(a[4]);
+  std::string host = (n > 5 && !isNullish(a[5])) ? rt->toString(a[5]) : "127.0.0.1";
+  if (host.empty() || host == "localhost")
+    host = "127.0.0.1";
+  struct sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons((uint16_t)port);
+  if (::inet_pton(AF_INET, host.c_str(), &dst.sin_addr) != 1)
+    return makeTcpErrObj(rt, "send", EINVAL);
+  ssize_t sent = ::sendto(fd, ptr + off, len, 0, (struct sockaddr*)&dst, sizeof(dst));
+  if (sent < 0)
+    return makeTcpErrObj(rt, "send", errno);
+  return fromNum((double)sent);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natUdpRecv(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  int fd = n > 0 ? toInt32(a[0]) : -1;
+  if (fd < 0)
+    return JS_NULL;
+  uint8_t buf[65536];
+  struct sockaddr_in src{};
+  socklen_t slen = sizeof(src);
+  ssize_t r = ::recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr*)&src, &slen);
+  if (r < 0) {
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+      return JS_NULL;
+    return makeTcpErrObj(rt, "recvfrom", errno);
+  }
+  JSTypedArray* bta = rt->newBuffer((u32)r);
+  if (r > 0)
+    memcpy(bta->data, buf, (size_t)r);
+  JSVal msgV = fromPtr(TAG_TYPED, bta);
+  JSVal rinfoV = makeUdpAddrObj(rt, src);
+  JSObject* out = rt->newObject(0, rt->objProto);
+  JSVal outV = fromPtr(TAG_OBJ, out);
+  JSVal roots[3] = {msgV, rinfoV, outV};
+  GcFrame gf{rt->gcTop, roots, 3};
+  rt->gcTop = &gf;
+  rt->setObjProp(asPtr<JSObject>(rinfoV), rt->internProp("size"), fromNum((double)r));
+  rt->setObjProp(out, rt->internProp("msg"), msgV);
+  rt->setObjProp(out, rt->internProp("rinfo"), rinfoV);
+  rt->gcTop = gf.prev;
+  return outV;
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natUdpClose(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  int fd = n > 0 ? toInt32(a[0]) : -1;
+  if (fd >= 0) {
+    getTier1(rt).unwatchFd(fd);
+    ::close(fd);
+  }
+  return JS_UNDEF;
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natSetDgramTick(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  getTier1(rt).dgramTickFn = (n > 0 && isTag(a[0], TAG_FUNC)) ? a[0] : JS_UNDEF;
+  return JS_UNDEF;
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natVmCompileCheck(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  std::string src = n > 0 ? rt->toString(a[0]) : "";
+  Parser parser(src, rt);
+  parser.parseProgram();
+  return JS_TRUE;
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natVmRunInThisContext(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  std::string src = n > 0 ? rt->toString(a[0]) : "";
+  return rt->evalSource(src, true);
+}
+
+[[gnu::noinline, gnu::cold]] static JSVal natVmRunInContext(JSRuntime* rt, JSVal, const JSVal* a, u32 n) {
+  if (n < 2 || !isTag(a[1], TAG_OBJ))
+    rt->throwTypeError("vm.runInContext requires a code string and context object");
+  std::string src = rt->toString(a[0]);
+  JSVal ctxV = a[1];
+  JSObject* ctxObj = asPtr<JSObject>(ctxV);
+
+  // Snapshot host globals (GC-rooted), isolate non-builtin globals, load sandbox properties.
+  std::vector<JSVal> savedGlobals(rt->globals.begin(), rt->globals.end());
+  GcFrame gfSaved{rt->gcTop, savedGlobals.data(), savedGlobals.size()};
+  rt->gcTop = &gfSaved;
+  GcFrame gfCtx{rt->gcTop, &ctxV, 1};
+  rt->gcTop = &gfCtx;
+
+  u32 baseCount = rt->builtinGlobalCount;
+  for (u32 gid = baseCount; gid < (u32)rt->globals.size(); gid++)
+    rt->globals[gid] = JS_UNDEF;
+
+  std::vector<u32> ctxGids;
+  auto ownKeys = rt->objOwnKeys(ctxObj);
+  for (u32 pid : ownKeys) {
+    if (rt->propIsSym[pid])
+      continue;
+    u32 gid = rt->internGlobal(rt->propNames[pid]);
+    JSVal pv = rt->getObjProp(ctxObj, pid);
+    rt->globals[gid] = pv;
+    ctxGids.push_back(gid);
+  }
+  std::vector<JSVal> preRun(rt->globals.begin(), rt->globals.end());
+  GcFrame gfPre{rt->gcTop, preRun.data(), preRun.size()};
+  rt->gcTop = &gfPre;
+
+  auto restoreAndSync = [&](bool syncBack) {
+    if (syncBack) {
+      std::vector<std::string_view> gidNames(rt->globals.size());
+      for (const auto& kv : rt->globalIds)
+        if (kv.second < gidNames.size())
+          gidNames[kv.second] = kv.first;
+      for (u32 gid = 0; gid < (u32)rt->globals.size(); gid++) {
+        bool wasCtx = std::find(ctxGids.begin(), ctxGids.end(), gid) != ctxGids.end();
+        bool changed = (gid >= preRun.size()) ? (rt->globals[gid] != JS_UNDEF) : (rt->globals[gid] != preRun[gid]);
+        if ((gid >= baseCount || wasCtx) && changed && !gidNames[gid].empty())
+          rt->setObjProp(ctxObj, rt->internProp(gidNames[gid]), rt->globals[gid]);
+      }
+    }
+    for (u32 gid = 0; gid < (u32)savedGlobals.size(); gid++)
+      rt->globals[gid] = savedGlobals[gid];
+    for (u32 gid = (u32)savedGlobals.size(); gid < (u32)rt->globals.size(); gid++)
+      rt->globals[gid] = JS_UNDEF;
+  };
+
+  ErrFrame ef;
+  ef.prev = rt->errTop;
+  ef.savedGcTop = rt->gcTop;
+  ef.savedVTop = rt->vtop;
+  ef.savedCallDepth = rt->callStack.size();
+  rt->errTop = &ef;
+  JSVal res = JS_UNDEF;
+  if (setjmp(ef.env) == 0) {
+    Parser parser(src, rt);
+    Ast* prog = parser.parseProgram();
+    Compiler comp(*rt);
+    JSProto* p = comp.compileProgram(prog, true);
+    JSClosure* cl = rt->newClosure(p);
+    res = rt->runFunc(cl, ctxV, nullptr, 0);
+    rt->errTop = ef.prev;
+    restoreAndSync(true);
+  } else {
+    rt->errTop = ef.prev;
+    JSVal err = rt->thrownVal;
+    restoreAndSync(true);
+    rt->gcTop = gfSaved.prev;
+    savedGlobals.clear();
+    savedGlobals.shrink_to_fit();
+    preRun.clear();
+    preRun.shrink_to_fit();
+    ctxGids.clear();
+    ctxGids.shrink_to_fit();
+    ownKeys.clear();
+    ownKeys.shrink_to_fit();
+    src.clear();
+    src.shrink_to_fit();
+    rt->throwVal(err);
+  }
+  rt->gcTop = gfSaved.prev;
+  return res;
+}
+
+static const char* kTier1DgramBootstrapJs = R"JS(
+((udp) => {
+  const activeUdp = [];
+  function dgramTick() {
+    let anyRef = false;
+    for (let i = activeUdp.length - 1; i >= 0; i--) {
+      const s = activeUdp[i];
+      if (s._closed || s._fd < 0) { activeUdp.splice(i, 1); continue; }
+      if (s._bound) {
+        for (;;) {
+          const pkt = udp.recv(s._fd);
+          if (pkt === null) break;
+          if (pkt && pkt.error) { s.emit('error', new Error(pkt.error)); break; }
+          s.emit('message', pkt.msg, pkt.rinfo);
+          if (s._closed || s._fd < 0) break;
+        }
+      }
+      if (!s._closed && s._fd >= 0 && s._refed) anyRef = true;
+    }
+    return anyRef;
+  }
+  function ensureDgramTick() { udp.setTick(dgramTick); }
+
+  class Socket extends EventEmitter {
+    constructor(typeOrOpts, listener) {
+      super();
+      this._type = typeof typeOrOpts === 'string' ? typeOrOpts : ((typeOrOpts && typeOrOpts.type) || 'udp4');
+      this._fd = udp.create();
+      if (typeof this._fd !== 'number') {
+        const msg = (this._fd && this._fd.error) ? this._fd.error : 'udp socket failed';
+        this._fd = -1;
+        throw new Error(msg);
+      }
+      this._bound = false;
+      this._closed = false;
+      this._refed = true;
+      this._addr = null;
+      if (typeof listener === 'function') this.on('message', listener);
+    }
+    bind(port, addr, cb) {
+      if (typeof port === 'function') { cb = port; port = 0; addr = '0.0.0.0'; }
+      else if (port && typeof port === 'object') {
+        cb = typeof addr === 'function' ? addr : cb;
+        addr = port.address || '0.0.0.0';
+        port = port.port || 0;
+      } else if (typeof addr === 'function') { cb = addr; addr = '0.0.0.0'; }
+      if (typeof cb === 'function') this.once('listening', cb);
+      const res = udp.bind(this._fd, port || 0, addr || '0.0.0.0');
+      if (res && res.error) {
+        const err = new Error(res.error);
+        queueMicrotask(() => this.emit('error', err));
+        return this;
+      }
+      this._bound = true;
+      this._addr = res;
+      if (!activeUdp.includes(this)) activeUdp.push(this);
+      ensureDgramTick();
+      queueMicrotask(() => { if (!this._closed) this.emit('listening'); });
+      return this;
+    }
+    address() {
+      if (this._closed || this._fd < 0) throw new Error('Socket is closed');
+      if (this._addr) return Object.assign({}, this._addr);
+      const res = udp.address(this._fd);
+      if (res && res.error) throw new Error(res.error);
+      this._addr = res;
+      return Object.assign({}, res);
+    }
+    send(msg, offset, length, port, addr, cb) {
+      let buf;
+      if (Array.isArray(msg)) buf = Buffer.concat(msg.map((c) => Buffer.isBuffer(c) ? c : Buffer.from(String(c))));
+      else if (Buffer.isBuffer(msg)) buf = msg;
+      else if (msg instanceof Uint8Array) buf = Buffer.from(msg.buffer, msg.byteOffset, msg.byteLength);
+      else buf = Buffer.from(String(msg));
+      let off = 0, len = buf.length, p, host = '127.0.0.1', done = null;
+      if (typeof length === 'number' && typeof port === 'number') {
+        off = offset | 0; len = length | 0; p = port;
+        if (typeof addr === 'function') { done = addr; }
+        else { if (addr) host = String(addr); if (typeof cb === 'function') done = cb; }
+      } else {
+        p = offset;
+        if (typeof length === 'function') { done = length; }
+        else {
+          if (length !== undefined && length !== null) host = String(length);
+          if (typeof port === 'function') done = port;
+          else if (typeof addr === 'function') done = addr;
+        }
+      }
+      if (!this._bound && !this._closed && this._fd >= 0) {
+        const br = udp.bind(this._fd, 0, '0.0.0.0');
+        if (br && !br.error) {
+          this._bound = true;
+          this._addr = br;
+          if (!activeUdp.includes(this)) activeUdp.push(this);
+          ensureDgramTick();
+        }
+      }
+      const res = udp.send(this._fd, buf, off, len, p | 0, host);
+      if (res && res.error) {
+        const err = new Error(res.error);
+        if (done) queueMicrotask(() => done(err));
+        else queueMicrotask(() => this.emit('error', err));
+      } else if (done) {
+        queueMicrotask(() => done(null, res));
+      }
+      return this;
+    }
+    close(cb) {
+      if (typeof cb === 'function') this.once('close', cb);
+      if (this._closed) return this;
+      this._closed = true;
+      if (this._fd >= 0) { udp.close(this._fd); this._fd = -1; }
+      const idx = activeUdp.indexOf(this);
+      if (idx >= 0) activeUdp.splice(idx, 1);
+      queueMicrotask(() => this.emit('close'));
+      return this;
+    }
+    ref() { this._refed = true; return this; }
+    unref() { this._refed = false; return this; }
+  }
+  function createSocket(typeOrOpts, listener) { return new Socket(typeOrOpts, listener); }
+  return { Socket, createSocket };
+})
+)JS";
+
+static const char* kTier1VmBootstrapJs = R"JS(
+((vmN) => {
+  const ctxSet = new WeakSet();
+  function createContext(sandbox) {
+    const obj = (sandbox !== undefined && sandbox !== null) ? sandbox : {};
+    if (typeof obj !== 'object' && typeof obj !== 'function')
+      throw new TypeError('sandbox must be an object');
+    ctxSet.add(obj);
+    return obj;
+  }
+  function isContext(obj) {
+    return (typeof obj === 'object' || typeof obj === 'function') && obj !== null && ctxSet.has(obj);
+  }
+  function runInContext(code, ctx) {
+    if (!isContext(ctx)) throw new TypeError('contextifiedObject must be a vm.Context');
+    return vmN.runInContext(String(code), ctx);
+  }
+  function runInNewContext(code, sandbox) {
+    const ctx = createContext(sandbox !== undefined ? sandbox : {});
+    return vmN.runInContext(String(code), ctx);
+  }
+  function runInThisContext(code) {
+    return vmN.runInThisContext(String(code));
+  }
+  class Script {
+    constructor(code) {
+      this._code = String(code);
+      vmN.check(this._code);
+    }
+    runInContext(ctx) { return runInContext(this._code, ctx); }
+    runInNewContext(sandbox) { return runInNewContext(this._code, sandbox); }
+    runInThisContext() { return runInThisContext(this._code); }
+  }
+  return { createContext, isContext, runInContext, runInNewContext, runInThisContext, Script };
+})
+)JS";
+
+// --- Round 6 Web/Node Globals Bootstrap: MessageChannel, MessagePort, WebSocket (RFC 6455) ---
+static const char* kWebRound6BootstrapJs = R"JS(
+((netMod, cryptoMod) => {
+  class MessagePort extends EventTarget {
+    constructor() {
+      super();
+      this._peer = null;
+      this._queue = [];
+      this._started = false;
+      this._closed = false;
+      this._refed = true;
+      this._scheduled = false;
+      this._onmessage = null;
+    }
+    get onmessage() { return this._onmessage; }
+    set onmessage(fn) {
+      if (this._onmessage) this.removeEventListener('message', this._onmessage);
+      this._onmessage = typeof fn === 'function' ? fn : null;
+      if (this._onmessage) {
+        this.addEventListener('message', this._onmessage);
+        this.start();
+      }
+    }
+    start() {
+      if (this._closed) return;
+      this._started = true;
+      if (this._queue.length > 0) this._schedule();
+    }
+    _schedule() {
+      if (this._scheduled || this._closed || !this._started || this._queue.length === 0) return;
+      this._scheduled = true;
+      const t = setTimeout(() => {
+        this._scheduled = false;
+        while (!this._closed && this._started && this._queue.length > 0) {
+          const data = this._queue.shift();
+          this.dispatchEvent({ type: 'message', data });
+        }
+      }, 0);
+      if (!this._refed && t && typeof t.unref === 'function') t.unref();
+    }
+    postMessage(data) {
+      if (this._closed || !this._peer || this._peer._closed) return;
+      const cloned = structuredClone(data);
+      this._peer._queue.push(cloned);
+      if (this._peer._started) this._peer._schedule();
+    }
+    close() {
+      this._closed = true;
+      this._queue.length = 0;
+    }
+    ref() { this._refed = true; return this; }
+    unref() { this._refed = false; return this; }
+  }
+
+  class MessageChannel {
+    constructor() {
+      this.port1 = new MessagePort();
+      this.port2 = new MessagePort();
+      this.port1._peer = this.port2;
+      this.port2._peer = this.port1;
+    }
+  }
+
+  const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+  function wsAcceptKey(key) {
+    return cryptoMod.createHash('sha1').update(String(key).trim() + WS_GUID).digest('base64');
+  }
+  function wsEncodeFrame(opcode, payload, mask) {
+    const len = payload.length;
+    let hdrLen = 2 + (len >= 65536 ? 8 : (len >= 126 ? 2 : 0)) + (mask ? 4 : 0);
+    const out = Buffer.alloc(hdrLen + len);
+    out[0] = 0x80 | (opcode & 0x0f);
+    let pos = 2;
+    const mbit = mask ? 0x80 : 0;
+    if (len < 126) {
+      out[1] = mbit | len;
+    } else if (len < 65536) {
+      out[1] = mbit | 126;
+      out[2] = (len >>> 8) & 0xff;
+      out[3] = len & 0xff;
+      pos = 4;
+    } else {
+      out[1] = mbit | 127;
+      const hi = Math.floor(len / 0x100000000);
+      const lo = len >>> 0;
+      out[2] = (hi >>> 24) & 0xff; out[3] = (hi >>> 16) & 0xff;
+      out[4] = (hi >>> 8) & 0xff; out[5] = hi & 0xff;
+      out[6] = (lo >>> 24) & 0xff; out[7] = (lo >>> 16) & 0xff;
+      out[8] = (lo >>> 8) & 0xff; out[9] = lo & 0xff;
+      pos = 10;
+    }
+    if (mask) {
+      const mk = cryptoMod.randomBytes(4);
+      out[pos] = mk[0]; out[pos + 1] = mk[1]; out[pos + 2] = mk[2]; out[pos + 3] = mk[3];
+      pos += 4;
+      for (let i = 0; i < len; i++) out[pos + i] = payload[i] ^ mk[i & 3];
+    } else if (len > 0) {
+      for (let i = 0; i < len; i++) out[pos + i] = payload[i];
+    }
+    return out;
+  }
+
+  class WebSocket extends EventTarget {
+    constructor(url, protocols) {
+      super();
+      this.CONNECTING = 0; this.OPEN = 1; this.CLOSING = 2; this.CLOSED = 3;
+      this.readyState = 0;
+      this.binaryType = 'uint8array';
+      this.protocol = '';
+      this._onopen = null; this._onmessage = null; this._onclose = null; this._onerror = null;
+      this._buf = Buffer.alloc(0);
+      this._fragOp = 0;
+      this._fragParts = [];
+      this._closedEmitted = false;
+      this._isClient = true;
+      this._sock = null;
+      if (url && typeof url === 'object' && url._serverSock) {
+        this.url = url.url || '';
+        this._isClient = false;
+        this._sock = url._serverSock;
+        this.readyState = 1;
+        this._wireSocket(url.head || Buffer.alloc(0));
+        return;
+      }
+      const u = url instanceof URL ? url : new URL(String(url));
+      if (u.protocol !== 'ws:') throw new Error('WebSocket only supports ws:// URLs');
+      this.url = u.href;
+      const host = u.hostname || '127.0.0.1';
+      const port = u.port ? Number(u.port) : 80;
+      const path = (u.pathname || '/') + (u.search || '');
+      const wsKey = cryptoMod.randomBytes(16).toString('base64');
+      const expectedAccept = wsAcceptKey(wsKey);
+      let hsDone = false;
+      let hsBuf = Buffer.alloc(0);
+      const sock = netMod.connect({ host, port }, () => {
+        const req = 'GET ' + path + ' HTTP/1.1\r\nHost: ' + host + ':' + port +
+                    '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ' + wsKey +
+                    '\r\nSec-WebSocket-Version: 13\r\n\r\n';
+        sock.write(Buffer.from(req));
+      });
+      this._sock = sock;
+      function findHdrEnd(b) {
+        for (let i = 0; i + 3 < b.length; i++)
+          if (b[i] === 13 && b[i + 1] === 10 && b[i + 2] === 13 && b[i + 3] === 10) return i;
+        return -1;
+      }
+      sock.on('data', (chunk) => {
+        if (!hsDone) {
+          hsBuf = Buffer.concat([hsBuf, chunk]);
+          const sep = findHdrEnd(hsBuf);
+          if (sep < 0) return;
+          const headStr = Buffer.from(hsBuf.subarray(0, sep)).toString('utf8');
+          const rest = Buffer.from(hsBuf.subarray(sep + 4));
+          hsBuf = Buffer.alloc(0);
+          const lines = headStr.split('\r\n');
+          const stLine = lines[0] || '';
+          const hdrs = {};
+          for (let i = 1; i < lines.length; i++) {
+            const c = lines[i].indexOf(':');
+            if (c > 0) hdrs[lines[i].slice(0, c).trim().toLowerCase()] = lines[i].slice(c + 1).trim();
+          }
+          if (!stLine.includes(' 101') || hdrs['sec-websocket-accept'] !== expectedAccept) {
+            this._fail(new Error('WebSocket handshake failed'));
+            return;
+          }
+          hsDone = true;
+          this.readyState = 1;
+          this.dispatchEvent({ type: 'open' });
+          if (rest.length > 0) this._feed(rest);
+          return;
+        }
+        this._feed(chunk);
+      });
+      sock.on('close', () => this._finishClose(1000, '', true));
+      sock.on('end', () => this._finishClose(1000, '', true));
+      sock.on('error', (e) => this._fail(e));
+    }
+    _bindProp(ev, field, fn) {
+      if (this[field]) this.removeEventListener(ev, this[field]);
+      this[field] = typeof fn === 'function' ? fn : null;
+      if (this[field]) this.addEventListener(ev, this[field]);
+    }
+    get onopen() { return this._onopen; }
+    set onopen(fn) { this._bindProp('open', '_onopen', fn); }
+    get onmessage() { return this._onmessage; }
+    set onmessage(fn) { this._bindProp('message', '_onmessage', fn); }
+    get onclose() { return this._onclose; }
+    set onclose(fn) { this._bindProp('close', '_onclose', fn); }
+    get onerror() { return this._onerror; }
+    set onerror(fn) { this._bindProp('error', '_onerror', fn); }
+
+    _wireSocket(head) {
+      this._sock.on('data', (chunk) => this._feed(chunk));
+      this._sock.on('close', () => this._finishClose(1000, '', true));
+      this._sock.on('end', () => this._finishClose(1000, '', true));
+      this._sock.on('error', (e) => this._fail(e));
+      if (head && head.length > 0) queueMicrotask(() => this._feed(head));
+    }
+    _fail(err) {
+      this.dispatchEvent({ type: 'error', error: err, message: err ? String(err.message || err) : 'error' });
+      this._finishClose(1006, '', false);
+    }
+    _finishClose(code, reason, clean) {
+      if (this._closedEmitted) return;
+      this._closedEmitted = true;
+      this.readyState = 3;
+      if (this._sock && !this._sock.destroyed) this._sock.destroy();
+      this.dispatchEvent({ type: 'close', code, reason, wasClean: clean });
+    }
+    _feed(chunk) {
+      if (this.readyState >= 3) return;
+      this._buf = this._buf.length > 0 ? Buffer.concat([this._buf, chunk]) : Buffer.from(chunk);
+      while (this._buf.length >= 2) {
+        const b0 = this._buf[0], b1 = this._buf[1];
+        const fin = (b0 & 0x80) !== 0;
+        const op = b0 & 0x0f;
+        const masked = (b1 & 0x80) !== 0;
+        let plen = b1 & 0x7f;
+        let off = 2;
+        if (plen === 126) {
+          if (this._buf.length < 4) return;
+          plen = (this._buf[2] << 8) | this._buf[3];
+          off = 4;
+        } else if (plen === 127) {
+          if (this._buf.length < 10) return;
+          const hi = ((this._buf[2] << 24) | (this._buf[3] << 16) | (this._buf[4] << 8) | this._buf[5]) >>> 0;
+          const lo = ((this._buf[6] << 24) | (this._buf[7] << 16) | (this._buf[8] << 8) | this._buf[9]) >>> 0;
+          plen = hi * 0x100000000 + lo;
+          off = 10;
+        }
+        const need = off + (masked ? 4 : 0) + plen;
+        if (this._buf.length < need) return;
+        const payload = Buffer.alloc(plen);
+        if (masked) {
+          const m0 = this._buf[off], m1 = this._buf[off + 1], m2 = this._buf[off + 2], m3 = this._buf[off + 3];
+          const pOff = off + 4;
+          for (let i = 0; i < plen; i++) {
+            const m = (i & 3) === 0 ? m0 : (i & 3) === 1 ? m1 : (i & 3) === 2 ? m2 : m3;
+            payload[i] = this._buf[pOff + i] ^ m;
+          }
+        } else if (plen > 0) {
+          for (let i = 0; i < plen; i++) payload[i] = this._buf[off + i];
+        }
+        this._buf = Buffer.from(this._buf.subarray(need));
+        if (op === 0x9) {
+          if (this.readyState === 1) this._sock.write(wsEncodeFrame(0xA, payload, this._isClient));
+          continue;
+        }
+        if (op === 0xA) continue;
+        if (op === 0x8) {
+          let code = 1000, reason = '';
+          if (payload.length >= 2) {
+            code = (payload[0] << 8) | payload[1];
+            if (payload.length > 2) reason = Buffer.from(payload.subarray(2)).toString('utf8');
+          }
+          if (this.readyState === 1) this._sock.write(wsEncodeFrame(0x8, payload, this._isClient));
+          this._finishClose(code, reason, true);
+          return;
+        }
+        let effOp = op;
+        if (op === 0x0) {
+          this._fragParts.push(payload);
+          if (!fin) continue;
+          effOp = this._fragOp;
+        } else if (!fin) {
+          this._fragOp = op;
+          this._fragParts = [payload];
+          continue;
+        }
+        const full = this._fragParts.length > 0 ? Buffer.concat(this._fragParts) : payload;
+        this._fragParts = [];
+        this._fragOp = 0;
+        let data;
+        if (effOp === 0x1) {
+          data = full.toString('utf8');
+        } else {
+          const u8 = new Uint8Array(full.length);
+          for (let i = 0; i < full.length; i++) u8[i] = full[i];
+          data = this.binaryType === 'arraybuffer' ? u8.buffer : u8;
+        }
+        this.dispatchEvent({ type: 'message', data });
+      }
+    }
+    send(data) {
+      if (this.readyState !== 1) throw new Error('WebSocket is not open');
+      let op = 0x1, payload;
+      if (typeof data === 'string') {
+        payload = Buffer.from(data, 'utf8');
+      } else if (data instanceof ArrayBuffer) {
+        op = 0x2;
+        payload = Buffer.from(new Uint8Array(data));
+      } else if (ArrayBuffer.isView(data)) {
+        op = 0x2;
+        payload = Buffer.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      } else {
+        payload = Buffer.from(String(data), 'utf8');
+      }
+      this._sock.write(wsEncodeFrame(op, payload, this._isClient));
+    }
+    close(code, reason) {
+      if (this.readyState >= 2) return;
+      this.readyState = 2;
+      const c = typeof code === 'number' ? code : 1000;
+      const r = reason !== undefined ? Buffer.from(String(reason), 'utf8') : Buffer.alloc(0);
+      const p = Buffer.alloc(2 + r.length);
+      p[0] = (c >>> 8) & 0xff;
+      p[1] = c & 0xff;
+      for (let i = 0; i < r.length; i++) p[2 + i] = r[i];
+      if (this._sock && !this._sock.destroyed)
+        this._sock.write(wsEncodeFrame(0x8, p, this._isClient));
+      this._finishClose(c, reason !== undefined ? String(reason) : '', true);
+    }
+    static accept(req, sock, head) {
+      const key = (req && req.headers && req.headers['sec-websocket-key']) || '';
+      const accept = wsAcceptKey(key);
+      sock.write(Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n'));
+      return new WebSocket({ _serverSock: sock, head, url: (req && req.url) || '' });
+    }
+  }
+  WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
+  return { MessageChannel, MessagePort, WebSocket };
+})
+)JS";
+
+[[gnu::noinline, gnu::cold]] void JSRuntime::ensureWebRound6Globals() {
+  Tier1State& t = getTier1(this);
+  if (t.webRound6Val != JS_UNDEF)
+    return;
+  ensureWebFetchTier1();
+  JSVal cryptoMod = getBuiltinModule("crypto");
+  bool prevLazy = lazyGlobalsReady;
+  bool prevGc = gcEnabled;
+  lazyGlobalsReady = false;
+  gcEnabled = true;
+  JSVal factory = evalSource(kWebRound6BootstrapJs, true);
+  JSVal roots[3] = {netModVal, cryptoMod, factory};
+  GcFrame gf{gcTop, roots, 3};
+  gcTop = &gf;
+  JSVal res = call(factory, JS_UNDEF, &roots[0], 2);
+  t.webRound6Val = res;
+  if (isTag(res, TAG_OBJ)) {
+    JSObject* o = asPtr<JSObject>(res);
+    globals[internGlobal("MessageChannel")] = getObjProp(o, internProp("MessageChannel"));
+    globals[internGlobal("MessagePort")] = getObjProp(o, internProp("MessagePort"));
+    globals[internGlobal("WebSocket")] = getObjProp(o, internProp("WebSocket"));
+  }
+  gcTop = gf.prev;
+  lazyGlobalsReady = prevLazy;
+  gcEnabled = prevGc;
+}
+
 static void attachFsTier1Exts(JSRuntime* rt) {
   Tier1State& t = getTier1(rt);
   if (t.fsExtAdded)
@@ -6779,6 +7556,62 @@ void JSRuntime::initTier1Builtins() {
   if (mod == "zlib") {
     attachZlibTier1Exts(this);
     return zlibModVal;
+  }
+  if (mod == "dgram") {
+    Tier1State& t = getTier1(this);
+    if (t.dgramModVal == JS_UNDEF) {
+      bool prevLazy = lazyGlobalsReady;
+      bool prevGc = gcEnabled;
+      lazyGlobalsReady = false;
+      gcEnabled = true;
+      JSObject* nb = newObject(0, objProto);
+      auto addM = [&](const char* nm, JSNativeFn fn) {
+        setObjProp(nb, internProp(nm), fromPtr(TAG_FUNC, newClosure(nullptr, fn)));
+      };
+      addM("create", natUdpCreate);
+      addM("bind", natUdpBind);
+      addM("send", natUdpSend);
+      addM("recv", natUdpRecv);
+      addM("address", natUdpAddress);
+      addM("close", natUdpClose);
+      addM("setTick", natSetDgramTick);
+      JSVal natV = fromPtr(TAG_OBJ, nb);
+      JSVal factory = evalSource(kTier1DgramBootstrapJs, true);
+      JSVal roots[2] = {natV, factory};
+      GcFrame gf{gcTop, roots, 2};
+      gcTop = &gf;
+      t.dgramModVal = call(factory, JS_UNDEF, &roots[0], 1);
+      gcTop = gf.prev;
+      lazyGlobalsReady = prevLazy;
+      gcEnabled = prevGc;
+    }
+    return t.dgramModVal;
+  }
+  if (mod == "vm") {
+    Tier1State& t = getTier1(this);
+    if (t.vmModVal == JS_UNDEF) {
+      bool prevLazy = lazyGlobalsReady;
+      bool prevGc = gcEnabled;
+      lazyGlobalsReady = false;
+      gcEnabled = true;
+      JSObject* nb = newObject(0, objProto);
+      auto addM = [&](const char* nm, JSNativeFn fn) {
+        setObjProp(nb, internProp(nm), fromPtr(TAG_FUNC, newClosure(nullptr, fn)));
+      };
+      addM("runInContext", natVmRunInContext);
+      addM("runInThisContext", natVmRunInThisContext);
+      addM("check", natVmCompileCheck);
+      JSVal natV = fromPtr(TAG_OBJ, nb);
+      JSVal factory = evalSource(kTier1VmBootstrapJs, true);
+      JSVal roots[2] = {natV, factory};
+      GcFrame gf{gcTop, roots, 2};
+      gcTop = &gf;
+      t.vmModVal = call(factory, JS_UNDEF, &roots[0], 1);
+      gcTop = gf.prev;
+      lazyGlobalsReady = prevLazy;
+      gcEnabled = prevGc;
+    }
+    return t.vmModVal;
   }
   if (mod == "module") {
     Tier1State& t = getTier1(this);
